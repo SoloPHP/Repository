@@ -22,12 +22,12 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/' },
       { text: 'API', link: '/guide/api' },
       { text: 'Details', link: '/guide/details' },
-      { text: 'v1.6.0', link: 'https://github.com/SoloPHP/Repository/releases' },
+      { text: 'v1.7.0', link: 'https://github.com/SoloPHP/Repository/releases' },
     ],
 
     sidebar: [
       {
-        text: 'Solo Repository · 1.6',
+        text: 'Solo Repository · 1.7',
         items: [
           { text: 'Getting started', link: '/guide/' },
           { text: 'API reference', link: '/guide/api' },

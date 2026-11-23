@@ -23,6 +23,13 @@ use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
 use Solo\Repository\Repository;
 
+final readonly class Product
+{
+    public function __construct(public int $id, public string $sku, public string $price)
+    {
+    }
+}
+
 $db = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
 $db->executeStatement('CREATE TABLE products (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -30,22 +37,18 @@ $db->executeStatement('CREATE TABLE products (
     price DECIMAL(10, 2) NOT NULL
 )');
 
-/** @var Repository<stdClass> $products */
-$products = new Repository($db, new Mapping(
-    table: 'products',
-    columns: ['id' => Types::INTEGER, 'sku' => Types::STRING, 'price' => Types::DECIMAL],
-    hydrate: static fn(array $row): stdClass => (object) $row,
-));
+// The constructor gives the columns and builds the model; only the decimal is named.
+$products = new Repository($db, Mapping::of(Product::class, table: 'products', types: ['price' => Types::DECIMAL]));
 
 $id = $products->insertGetId(['sku' => 'CHAIR', 'price' => '49.90']);
 $products->update($id, ['price' => '59.90']);
 
-$product = $products->read()->find($id);
+$product = $products->read()->find($id); // Product|null
 $page = $products->read()->page(new PageRequest(1, 20, ['price' => 'ASC']), ['price >=' => '50.00']);
 // $page->items, and $page->total of every matching product
 ```
 
-`hydrate` receives values already converted by their DBAL types and may build an immutable model of your own. The columns of the mapping are the only fields a read or a write accepts.
+`Mapping::of()` reads each constructor parameter as the column of its name, typed by its PHP type (`int`, `string`, `bool`, `float`, `array` as JSON, dates and backed enums), and builds the model from values already converted by DBAL. Only a column whose type the default misreads, such as a date, decimal or binary one, is named in `types`. A model built another way gets a hand-written mapping: `new Mapping(table: 'products', columns: [...], hydrate: Product::fromRow(...))`. The columns of the mapping are the only fields a read or a write accepts.
 
 For an operation spanning repositories on the same connection, inject a
 `Solo\Repository\TransactionManager` constructed with that connection and call

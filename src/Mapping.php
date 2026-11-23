@@ -10,6 +10,7 @@ use InvalidArgumentException;
 use LogicException;
 use Solo\Repository\Internal\Identifier;
 use Solo\Repository\Internal\KeyType;
+use Solo\Repository\Internal\ModelColumns;
 use Solo\Repository\Relations\BelongsTo;
 use Solo\Repository\Relations\Relation;
 
@@ -39,6 +40,8 @@ final readonly class Mapping
      *                                   key, such as those of its composite key, which ReadQuery::page()
      *                                   ends orders with as it ends a keyed mapping's with the primary
      *                                   key. Nothing else reads them: rows are still not addressed by them.
+     * @param class-string<T>|null $model The class the hydrator builds, when the mapping names it, as of()
+     *                                    does. The package does not read it: it is there for tools and tests.
      */
     public function __construct(
         public string $table,
@@ -50,6 +53,7 @@ final readonly class Mapping
         public ?Translations $translations = null,
         public array $relations = [],
         public array $pageOrderKey = [],
+        public ?string $model = null,
     ) {
         Identifier::assert($table);
         if ($primaryKey !== null) {
@@ -87,6 +91,49 @@ final readonly class Mapping
 
         $this->hydrate = $hydrate === null ? null : Closure::fromCallable($hydrate);
         $this->readColumns = $columns + ($translations->columns ?? []);
+    }
+
+    /**
+     * The mapping of a model whose constructor takes the row: each parameter is the column of the
+     * same name, read as the DBAL type its PHP type implies (int: bigint, string: string, and so on;
+     * see the API reference), and the hydrator passes the converted row to the constructor by name,
+     * building a backed enum with from(). $types names the columns the default misreads, such as a
+     * date, decimal or binary one. Translated fields are not columns: Translations names them.
+     *
+     * @template M of object
+     * @param class-string<M> $model
+     * @param array<string, string> $types Column => DBAL type name, for the columns the defaults miss.
+     * @param list<string> $except Parameters with defaults that the table has no column for.
+     * @param array<string, Relation> $relations
+     * @param list<string> $pageOrderKey
+     * @return self<M>
+     */
+    public static function of(
+        string $model,
+        string $table,
+        array $types = [],
+        array $except = [],
+        ?string $primaryKey = 'id',
+        bool $generatedId = true,
+        ?string $softDeleteColumn = null,
+        ?Translations $translations = null,
+        array $relations = [],
+        array $pageOrderKey = [],
+    ): self {
+        [$columns, $hydrate] = ModelColumns::of($model, $types, $except, $translations->columns ?? []);
+
+        return new self(
+            table: $table,
+            columns: $columns,
+            hydrate: $hydrate,
+            primaryKey: $primaryKey,
+            generatedId: $generatedId,
+            softDeleteColumn: $softDeleteColumn,
+            translations: $translations,
+            relations: $relations,
+            pageOrderKey: $pageOrderKey,
+            model: $model,
+        );
     }
 
     /** @internal The primary key that an operation addresses rows by. */

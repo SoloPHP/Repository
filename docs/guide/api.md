@@ -1,6 +1,6 @@
 # Public API reference
 
-This reference describes Solo Repository 1.6: PHP 8.3+, Doctrine DBAL `^4.6`, and the `Solo\Repository` namespace. Relation definitions live in `Solo\Repository\Relations`. See the [design and integration guide](details.md) and `examples/definitions.php` in the source checkout.
+This reference describes Solo Repository 1.7: PHP 8.3+, Doctrine DBAL `^4.6`, and the `Solo\Repository` namespace. Relation definitions live in `Solo\Repository\Relations`. See the [design and integration guide](details.md) and `examples/definitions.php` in the source checkout.
 
 `Repository<T>`, `Mapping<T>` and `ReadQuery<T>` use PHPDoc generics, where `T` is an object. `T` is covariant, so `Repository<Product>` is accepted where `Repository<object>` is expected. Relation definitions are generic over their owner and target models, so static analysis checks every `assign` callback against the target mapping. The runtime checks that hydration and relation assignment return objects; it does not enforce their concrete class. `Mapping`, `ReadQuery`, `TransactionManager`, the configuration objects and the write helpers are `final readonly`; `Repository` is `readonly` and may be extended into a [typed repository](#typed-repositories). Readonly configuration does not make the shared DBAL connection, returned models or objects captured by callbacks immutable.
 
@@ -100,7 +100,21 @@ Mapping::__construct(
     ?Translations $translations = null,
     array $relations = [],         // array<string, Relations\Relation>
     array $pageOrderKey = [],      // list<string>: what ends page orders without a primary key
+    ?string $model = null,         // class-string<T>: the class the hydrator builds, if named
 );
+
+Mapping::of(
+    string $model,                 // class-string<M>: the columns and hydrator come from its constructor
+    string $table,
+    array $types = [],             // array<string, string>: column => DBAL type, where the default differs
+    array $except = [],            // list<string>: parameters with defaults that the table lacks
+    ?string $primaryKey = 'id',
+    bool $generatedId = true,
+    ?string $softDeleteColumn = null,
+    ?Translations $translations = null,
+    array $relations = [],
+    array $pageOrderKey = [],
+): Mapping;                        // Mapping<M>
 
 Mapping::columnType(string $column): string;
 Mapping::fieldType(string $field): string;
@@ -108,7 +122,44 @@ Mapping::readColumns(): array;      // array<string, string>
 Mapping::relation(string $name): Relations\Relation;
 ```
 
-All constructor settings are public readonly properties; `hydrate` is stored as a `Closure`, or NULL. A mapping without a hydrator, such as one for a link table that no model represents, is read as rows: `rows()`, aggregates, `queryBuilder()`, related filters and writes work, while `find()`, `findOneBy()`, `findBy()`, `iterateById()` and loading it as a relation target throw `LogicException` before SQL. `columnType()` accepts only base columns. `fieldType()` accepts base or translated fields. `readColumns()` returns their combined type map, and `relation()` looks up a configured relation. Unknown names throw `InvalidArgumentException`.
+All constructor settings are public readonly properties; `hydrate` is stored as a `Closure`, or NULL. `model` names the class the hydrator builds, for tools and tests; nothing in the package reads it. A mapping without a hydrator, such as one for a link table that no model represents, is read as rows: `rows()`, aggregates, `queryBuilder()`, related filters and writes work, while `find()`, `findOneBy()`, `findBy()`, `iterateById()` and loading it as a relation target throw `LogicException` before SQL. `columnType()` accepts only base columns. `fieldType()` accepts base or translated fields. `readColumns()` returns their combined type map, and `relation()` looks up a configured relation. Unknown names throw `InvalidArgumentException`.
+
+`Mapping::of()` builds the mapping of a model whose constructor takes the row. Each constructor parameter is the column of the same name, read as the DBAL type its PHP type implies, and the hydrator passes the converted row to the constructor by name:
+
+| Parameter type | Column type |
+|---|---|
+| `int`, int-backed enum | `bigint` |
+| `string`, string-backed enum | `string` |
+| `bool` | `boolean` |
+| `float` | `float` |
+| `array` | `json` |
+| `DateTime` | `datetime` |
+| `DateTimeImmutable` | `datetime_immutable` |
+
+A backed enum is built with `from()` from its backing value, which the column may hold as the other scalar, such as a numeric string-backed case in an integer column; a value the enum does not have fails the read with a `ValueError`. NULL is passed on as NULL, so a column that can hold NULL needs a nullable parameter. `types` names the type of every other column: one the default misreads, such as `date`, `decimal` or `binary`, and one of a parameter whose type is not in the table, such as a value object of a custom DBAL type, which the hydrator then passes on as the type converts it. A `smallint`, `integer` or `text` column needs no entry: within its range, read as `bigint` or `string` it reads, compares and writes as under its own type. Beyond the PHP integer range, `integer` and `smallint` reject a value before SQL while `bigint` leaves it to the server, where PostgreSQL raises an error: `findOrFail()` of such an ID on an `integer` key then fails instead of finding nothing, so name `Types::INTEGER` in `types` where that matters. `except` lists parameters with default values that the table has no column for; they keep their defaults. A parameter with a default is still a column otherwise, such as an `array` of related models the constructor takes: name it in `except`, or the first read fails on the missing column. Translated fields are named by `Translations`, not by the constructor's types: they are not columns, and their parameters must be nullable strings, which read NULL where a locale has no translation. The rest of the settings are those of the constructor.
+
+```php
+final readonly class Product
+{
+    public function __construct(
+        public int $id,
+        public string $sku,
+        public string $price,
+        public ProductStatus $status,
+        public ?string $name,
+    ) {
+    }
+}
+
+$mapping = Mapping::of(
+    Product::class,
+    table: 'products',
+    types: ['price' => Types::DECIMAL],
+    translations: new Translations('product_translations', 'product_id', ['name' => Types::STRING]),
+); // Mapping<Product>
+```
+
+The rule is closed: there is no name conversion, no attribute and no nested object. A parameter whose type is a union, `mixed`, undeclared or a class outside the table needs an entry in `types`, a variadic parameter is rejected, and a model whose hydration needs more, such as reading NULL as zero, keeps a hand-written `hydrate`. DBAL 4.6 deprecates its mutable date types, `datetime` and `date` among them, in favour of the immutable ones; a `DateTime` parameter is read as `datetime` while the connection has the type, and new models are better off with `DateTimeImmutable`. The constructor is read once, when the mapping is built.
 
 Names in `columns`, criteria, projections, sorting and write data are database column names. A hydrator can convert them to camelCase properties or invoke any application constructor. Names form an allowlist, not SQL expressions. Table names, column names and relation names must match `[A-Za-z_][A-Za-z0-9_]*`; schema-qualified tables are not supported. Identifiers are quoted through DBAL and values are bound separately.
 

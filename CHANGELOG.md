@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.7.0 — 2026-11-23
+
+### Features
+
+- `Mapping::of()` builds the mapping of a model whose constructor takes the row: each
+  parameter is the column of the same name, its DBAL type follows its PHP type (`int` and
+  int-backed enums `bigint`, `string` and string-backed enums `string`, `bool`, `float`,
+  `array` as `json`, `DateTime` as `datetime`, `DateTimeImmutable`), and the hydrator
+  passes the converted row to the constructor by name, building backed enums with
+  `from()`. `types` names the columns whose type differs, such as a date, decimal or
+  binary column, `except` the parameters with defaults that the table lacks, and
+  translated fields stay with `Translations`. A smallint, integer or text column needs no
+  entry: within its range, read as bigint or string it reads, compares and writes as under
+  its own type, which the database suite checks on MySQL, MariaDB and PostgreSQL. Beyond the
+  PHP integer range, bigint leaves a value to the server where integer rejects it first.
+  See [Mapping and types](https://solophp.github.io/Repository/guide/api#mapping-and-types).
+- `Mapping` takes and exposes `model`, the class its hydrator builds, when a mapping names
+  it; `Mapping::of()` always does.
+
 ## 1.6.0 — 2026-11-15
 
 ### Features

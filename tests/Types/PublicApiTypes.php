@@ -203,3 +203,10 @@ function relationsInferTheirOwnerAndTarget(): void
         new BelongsTo($target, 'category_id', $assign),
     );
 }
+
+function modelMappingsKnowTheirModel(Connection $connection): void
+{
+    $categories = Mapping::of(Category::class, table: 'categories');
+    assertType('Solo\Repository\Mapping<Solo\Repository\Tests\Types\Category>', $categories);
+    assertType('Solo\Repository\Tests\Types\Category|null', (new Repository($connection, $categories))->read()->find(1));
+}

@@ -27,7 +27,7 @@ Solo Repository turns database rows into ordinary PHP objects, resolves translat
 
 ## Testing on MySQL, MariaDB and PostgreSQL
 
-The shared suite checks generated IDs and CRUD, decimal/bool/date/JSON conversion, LIKE escaping (on MySQL and MariaDB also under `NO_BACKSLASH_ESCAPES`), soft delete and keyset iteration, pages whose ties fall to the key, native row upserts and PATCH upserts of translations, the single fallback rule, four relation types, nested EXISTS, ordering and filtering by `BelongsTo` paths and `findOrFail()` of hidden rows. Locking reads are checked with a second session: which rows the lock holds and how such a read differs from the snapshot of a REPEATABLE READ transaction on each database. A second session also stores a pair between the read and the insert of `attach()`: at the server's isolation level and at REPEATABLE READ the suite checks where the conflict is skipped and where the transaction is refused. Separate scenarios check batch boundaries, a statement with the server's maximum number of parameters (65,535), ordering of a 905-item collection, release of the previous page, string keys and native PostgreSQL UUIDs, rollback of a late batch and continuation of an outer transaction after a savepoint. The schemas have real FK and UNIQUE constraints; the tests run SQL on the servers without platform mocks.
+The shared suite checks generated IDs and CRUD, decimal/bool/date/JSON conversion, that the smallint, integer and text columns of a `Mapping::of()` model read, compare and write as their exact types do, LIKE escaping (on MySQL and MariaDB also under `NO_BACKSLASH_ESCAPES`), soft delete and keyset iteration, pages whose ties fall to the key, native row upserts and PATCH upserts of translations, the single fallback rule, four relation types, nested EXISTS, ordering and filtering by `BelongsTo` paths and `findOrFail()` of hidden rows. Locking reads are checked with a second session: which rows the lock holds and how such a read differs from the snapshot of a REPEATABLE READ transaction on each database. A second session also stores a pair between the read and the insert of `attach()`: at the server's isolation level and at REPEATABLE READ the suite checks where the conflict is skipped and where the transaction is refused. Separate scenarios check batch boundaries, a statement with the server's maximum number of parameters (65,535), ordering of a 905-item collection, release of the previous page, string keys and native PostgreSQL UUIDs, rollback of a late batch and continuation of an outer transaction after a savepoint. The schemas have real FK and UNIQUE constraints; the tests run SQL on the servers without platform mocks.
 
 `.github/workflows/tests.yml` keeps three jobs of the main SQLite suite and runs `Database` on each of the three databases for the same combinations:
 
@@ -73,7 +73,7 @@ MySQL 8.4, MariaDB 12.3 and PostgreSQL 17 are the verified server platforms. Mar
 | Area | Decision |
 |---|---|
 | Foundation | PHP ≥ 8.3, Doctrine DBAL 4.x with 4.6 as the minimum. No other runtime dependencies |
-| Model | Any object, built by an explicit `hydrate(array): object` function. No base `Entity`, no reflection |
+| Model | Any object, built by an explicit `hydrate(array): object` function, or by its constructor through `Mapping::of()`, which reads the constructor's parameters once when the mapping is built. No base `Entity`, no attributes, no property access |
 | Configuration | One immutable `Mapping`: table, column types, key, hydrator and optional features |
 | Reads | `Repository` creates an independent `ReadQuery`; `withLocale()` and `with()` settings are kept |
 | Writes | Explicit operations on data; the result is affected rows or an explicitly requested ID. No automatic re-read of the model |
@@ -116,6 +116,8 @@ The package has no SQL AST of its own, no dialect engine and no public `select/f
 `Mapping` holds `table`, `columns`, `hydrate`, `primaryKey = 'id'` (NULL for a table without a single-column key), `generatedId = true`, and the optional `translations`, `relations` and `softDeleteColumn`.
 
 `hydrate` may be NULL for a table that is read only as rows, such as a link table without a model of its own. `rows()`, aggregates, `queryBuilder()`, related filters and writes work for it, while `find()`, `findOneBy()`, `findBy()`, `iterateById()` and loading it as a relation target throw `LogicException` before SQL.
+
+`Mapping::of()` derives `columns` and `hydrate` from a model's constructor: a parameter is the column of its name, typed by its PHP type, and the hydrator calls the constructor with the converted row by name, building backed enums with `from()`. Only what the default misreads is named, in `types`; parameters the table lacks, in `except`. A model that is not a plain constructor of its row keeps a hand-written hydrator. The rule does not convert names and reads no attributes: the constructor stays the model's own.
 
 `columns` is an associative array of `column_name => DBAL type name`. These names are used in filters, sorting, writes and row results. It is also an allowlist: an unknown field is an error before SQL. camelCase, private properties and constructors stay the hydrator's job. SQL identifiers are validated and quoted by DBAL; values are always bound as parameters.
 

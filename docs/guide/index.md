@@ -25,18 +25,38 @@ use Doctrine\DBAL\Types\Types;
 use Solo\Repository\Mapping;
 use Solo\Repository\Repository;
 
-/** @var Repository<stdClass> $products */
-$products = new Repository($db, new Mapping(
+final readonly class Product
+{
+    public function __construct(public int $id, public string $sku, public string $price)
+    {
+    }
+}
+
+/** @var Repository<Product> $products */
+$products = new Repository($db, Mapping::of(
+    Product::class,
     table: 'products',
-    columns: ['id' => Types::INTEGER, 'sku' => Types::STRING, 'price' => Types::DECIMAL],
-    hydrate: static fn(array $row): stdClass => (object) $row,
+    types: ['price' => Types::DECIMAL],
 ));
 ```
 
-Column names form an allowlist. The hydrator receives DBAL-converted values:
-`decimal` is a string and `datetime_immutable` is a `DateTimeImmutable`.
-Replace the object cast with your model constructor when needed. The package
-does not create or inspect your schema automatically.
+The model's constructor gives the mapping its columns and hydrator: each
+parameter is the column of its name, read as the DBAL type its PHP type
+implies, and the model is built from DBAL-converted values. Only a column
+whose type the default misreads is named, here the `decimal` price, which
+stays a string. Column names form an allowlist. The package does not create
+or inspect your schema automatically.
+
+A model built another way gets a hand-written mapping, with the columns and a
+hydrator of its own:
+
+```php
+$products = new Repository($db, new Mapping(
+    table: 'products',
+    columns: ['id' => Types::INTEGER, 'sku' => Types::STRING, 'price' => Types::DECIMAL],
+    hydrate: static fn(array $row): Product => new Product($row['id'], $row['sku'], $row['price']),
+));
+```
 
 ## Write explicitly
 

@@ -19,7 +19,7 @@ hero:
 features:
   - icon: 🧩
     title: Explicit mapping
-    details: Map an existing table to ordinary PHP objects. Values are converted before your hydrator runs; partial reads return typed rows.
+    details: Map an existing table to ordinary PHP objects, or let a model's constructor give the columns and the hydrator. Values are converted before the model is built; partial reads return typed rows.
   - icon: 🔎
     title: Reusable queries
     details: Branch independent ReadQuery settings for locale, visibility, and includes. Group criteria with Filter, select related owners with EXISTS or a BelongsTo path such as `category.name`, search with LIKE patterns that escape the same way on every database, and read pages that keep tied rows in place and count only when they must.
@@ -63,16 +63,22 @@ use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
 use Solo\Repository\Repository;
 
-/** @var Repository<stdClass> $products */
-$products = new Repository($db, new Mapping(
+final readonly class Product
+{
+    public function __construct(public int $id, public string $sku, public string $price)
+    {
+    }
+}
+
+$products = new Repository($db, Mapping::of(
+    Product::class,
     table: 'products',
-    columns: ['id' => Types::INTEGER, 'sku' => Types::STRING, 'price' => Types::DECIMAL],
-    hydrate: static fn(array $row): stdClass => (object) $row,
+    types: ['price' => Types::DECIMAL],
 ));
 
 $id = $products->insertGetId(['sku' => 'CHAIR', 'price' => '49.90']);
 $products->update($id, ['price' => '59.90']);
-$product = $products->read()->find($id);
+$product = $products->read()->find($id); // Product|null
 
 $page = $products->read()->page(
     new PageRequest(page: 1, perPage: 20, orderBy: ['price' => 'ASC']),
@@ -80,7 +86,9 @@ $page = $products->read()->page(
 );
 ```
 
-Replace the object cast with your model constructor. Writes do not reread a
+`Mapping::of()` takes the columns and the hydrator from the constructor and
+names only the columns whose type the default misreads; a model built another
+way gets `new Mapping(table:, columns:, hydrate:)`. Writes do not reread a
 model automatically; `rows()` supports projections without hydration. Read the
 [getting-started guide](./guide/index.md) and [API reference](./guide/api.md) for
 translations, relations, visibility, and transaction contracts.

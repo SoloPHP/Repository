@@ -19,18 +19,24 @@ $db->executeStatement(
     . 'sku TEXT UNIQUE, price DECIMAL(10, 2), deleted_at DATETIME)',
 );
 
-/** @var Repository<stdClass> $items */
+final readonly class Item
+{
+    public function __construct(
+        public int $id,
+        public string $sku,
+        public string $price,
+        public ?DateTimeImmutable $deleted_at,
+    ) {
+    }
+}
+
+// The constructor gives the columns and builds the model; only the decimal is named.
 $items = new Repository(
     connection: $db,
-    mapping: new Mapping(
+    mapping: Mapping::of(
+        Item::class,
         table: 'items',
-        columns: [
-            'id' => Types::INTEGER,
-            'sku' => Types::STRING,
-            'price' => Types::DECIMAL,
-            'deleted_at' => Types::DATETIME_IMMUTABLE,
-        ],
-        hydrate: static fn(array $row): stdClass => (object) $row,
+        types: ['price' => Types::DECIMAL],
         softDeleteColumn: 'deleted_at',
     ),
 );
@@ -46,7 +52,7 @@ $db->transactional(static function () use ($items): void {
 $active = $items->read();
 $all = $active->withVisibility(Visibility::All);
 $chair = $active->findOneBy(['sku' => 'CHAIR']);
-assert($chair instanceof stdClass);
+assert($chair instanceof Item);
 $items->update($chair->id, ['price' => '59.90']);
 $items->delete($chair->id);
 
