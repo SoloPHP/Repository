@@ -31,7 +31,7 @@ $products = new Repository(
         translations: new Translations(
             table: 'product_translations',
             foreignKey: 'product_id',
-            columns: ['name' => Types::STRING, 'description' => Types::TEXT],
+            columns: ['name', 'description'], // each read as a string
             defaultLocale: 'en',
         ),
     ),

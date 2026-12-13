@@ -186,9 +186,9 @@ final class UpsertTest extends TestCase
         yield 'empty key' => [[], ['enabled' => true], [], 'An upsert requires the columns of a unique key.'];
         yield 'NULL in the key' => [['owner_id' => 1, 'channel' => null], [], [], 'Upsert key values cannot be NULL.'];
         yield 'list key' => [[1], [], [], 'Data must be keyed by mapped column names.'];
-        yield 'unknown key column' => [['owner' => 1], [], [], 'Unknown mapped column "owner".'];
-        yield 'unknown data column' => [self::KEY, ['missing' => 1], [], 'Unknown mapped column "missing".'];
-        yield 'unknown insert-only column' => [self::KEY, [], ['missing' => 1], 'Unknown mapped column "missing".'];
+        yield 'unknown key column' => [['owner' => 1], [], [], 'Unknown mapped column "owner" of "settings".'];
+        yield 'unknown data column' => [self::KEY, ['missing' => 1], [], 'Unknown mapped column "missing" of "settings".'];
+        yield 'unknown insert-only column' => [self::KEY, [], ['missing' => 1], 'Unknown mapped column "missing" of "settings".'];
         yield 'key column in the data' => [self::KEY, ['channel' => 'sms'], [], $overlap];
         yield 'key column in the insert-only values' => [self::KEY, [], ['owner_id' => 2], $overlap];
         yield 'data in the insert-only values' => [self::KEY, ['threshold' => 1], ['threshold' => 2], $overlap];

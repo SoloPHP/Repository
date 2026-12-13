@@ -102,7 +102,7 @@ function productRepository(Connection $db): Repository
         translations: new Translations(
             table: 'category_translations',
             foreignKey: 'category_id',
-            columns: ['name' => Types::STRING],
+            columns: ['name'],
             defaultLocale: 'en',
         ),
         softDeleteColumn: 'deleted_at',
@@ -120,7 +120,7 @@ function productRepository(Connection $db): Repository
         translations: new Translations(
             table: 'tag_translations',
             foreignKey: 'tag_id',
-            columns: ['name' => Types::STRING],
+            columns: ['name'],
             defaultLocale: 'en',
         ),
         softDeleteColumn: 'deleted_at',
@@ -205,7 +205,7 @@ function independentReads(Repository $products, int $id): array
     return [
         'uk' => $uk->find($id),
         'en' => $en->find($id),
-        'default' => $products->read()->find($id), // defaultLocale=en, без includes
+        'default' => $products->find($id),        // defaultLocale=en, без includes
         'ukAgain' => $uk->find($id),              // настройки остались прежними
     ];
 }
@@ -213,7 +213,7 @@ function independentReads(Repository $products, int $id): array
 /** @param Repository<Product> $products */
 function relationPredicates(Repository $products): array
 {
-    return $products->read()->findBy(
+    return $products->findBy(
         Filter::all(
             // Это два EXISTS: товар имеет sale-тег и отдельно new-тег.
             Filter::related('tags', ['slug' => 'sale']),
@@ -291,7 +291,6 @@ function updateProduct(Connection $db, Repository $products, int $id, array $tag
 function adminRead(Repository $products, int $id): ?Product
 {
     return $products
-        ->read()
         ->withVisibility(Visibility::All)
         ->with([new Load('tags', visibility: Visibility::All)])
         ->find($id);

@@ -97,7 +97,7 @@ final class PredicateCompiler
 
             [$field, $operator] = self::parseCondition($key);
             $type = $this->fields === null ? $mapping->columnType($field) : $mapping->fieldType($field);
-            self::validateValue($field, $type, $operator, $value);
+            $value = self::acceptValue($field, $type, $operator, $value);
             $parts[] = $value === [] ? $operator === 'NOT IN' : new Condition($field, $operator, $value, $type);
         }
 
@@ -176,21 +176,23 @@ final class PredicateCompiler
         return [$matches[1], $operator];
     }
 
-    private static function validateValue(string $field, string $type, string $operator, mixed $value): void
+    /** The value as the condition binds it: checked, with a backed enum as its backing value. */
+    private static function acceptValue(string $field, string $type, string $operator, mixed $value): mixed
     {
         if ($operator === 'IN' || $operator === 'NOT IN') {
             if (!is_array($value)) {
                 throw new InvalidArgumentException('IN and NOT IN require an array of values.');
             }
 
+            $elements = [];
             foreach ($value as $element) {
                 if ($element === null || is_array($element)) {
                     throw new InvalidArgumentException('IN values cannot contain NULL or nested arrays.');
                 }
-                FieldValue::assert($field, $type, $element);
+                $elements[] = FieldValue::accept($field, $type, $element);
             }
 
-            return;
+            return $elements;
         }
 
         if (is_array($value)) {
@@ -202,10 +204,10 @@ final class PredicateCompiler
                 throw new InvalidArgumentException('NULL is only supported with = or !=.');
             }
 
-            return;
+            return null;
         }
 
-        FieldValue::assert($field, $type, $value);
+        $value = FieldValue::accept($field, $type, $value);
         if (self::isLike($operator) && self::endsInEscape($value)) {
             throw new InvalidArgumentException(sprintf(
                 'The LIKE pattern of field "%s" ends in an unpaired escape character "\\"; '
@@ -213,6 +215,8 @@ final class PredicateCompiler
                 $field,
             ));
         }
+
+        return $value;
     }
 
     private static function isLike(string $operator): bool

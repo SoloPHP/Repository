@@ -234,7 +234,7 @@ final class RelationOrderTest extends TestCase
             $categories->with([new Load('products', orderBy: ['maker.name' => 'ASC'])])->find(20);
             self::fail('An unknown relation in a collection order is rejected.');
         } catch (InvalidArgumentException $exception) {
-            self::assertSame('Unknown mapped relation "maker".', $exception->getMessage());
+            self::assertSame('Unknown mapped relation "maker" of "products".', $exception->getMessage());
             self::assertSame([], $this->log->statements());
         }
     }
@@ -255,13 +255,13 @@ final class RelationOrderTest extends TestCase
     {
         $syntax = 'Order must use field names or relation paths to fields.';
 
-        yield 'unknown relation' => [['maker.name' => 'ASC'], 'Unknown mapped relation "maker".'];
+        yield 'unknown relation' => [['maker.name' => 'ASC'], 'Unknown mapped relation "maker" of "products".'];
         yield 'collection relation' => [
             ['variants.sku' => 'ASC'],
             'An order path follows BelongsTo relations only; "variants" is not one.',
         ];
-        yield 'unknown target field' => [['category.missing' => 'ASC'], 'Unknown mapped field "missing".'];
-        yield 'relation without a field' => [['category' => 'ASC'], 'Unknown mapped field "category".'];
+        yield 'unknown target field' => [['category.missing' => 'ASC'], 'Unknown mapped field "missing" of "categories".'];
+        yield 'relation without a field' => [['category' => 'ASC'], 'Unknown mapped field "category" of "products".'];
         yield 'empty segment' => [['category..name' => 'ASC'], $syntax];
         yield 'trailing dot' => [['category.' => 'ASC'], $syntax];
         yield 'quoted segment' => [['category."name"' => 'ASC'], $syntax];

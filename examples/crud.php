@@ -49,16 +49,16 @@ $db->transactional(static function () use ($items): void {
     ], batchSize: 2);
 });
 
-$active = $items->read();
-$all = $active->withVisibility(Visibility::All);
-$chair = $active->findOneBy(['sku' => 'CHAIR']);
+$chair = $items->findOneBy(['sku' => 'CHAIR']);
 assert($chair instanceof Item);
 $items->update($chair->id, ['price' => '59.90']);
 $items->delete($chair->id);
 
-echo 'Active: ' . $active->count() . '; including deleted: ' . $all->count() . PHP_EOL;
+// The repository reads the active rows; another visibility starts a query of its own.
+echo 'Active: ' . $items->count() . '; including deleted: '
+    . $items->withVisibility(Visibility::All)->count() . PHP_EOL;
 
-$export = $active->iterateById(
+$export = $items->read()->iterateById(
     criteria: Filter::any(['price >=' => '100.00'], ['sku' => 'LAMP']),
     batchSize: 1,
 );
@@ -67,9 +67,9 @@ foreach ($export as $item) {
 }
 
 $items->restore($chair->id);
-echo json_encode($active->rows(['id', 'sku'], orderBy: ['id' => 'ASC']), JSON_THROW_ON_ERROR) . PHP_EOL;
+echo json_encode($items->rows(['id', 'sku'], orderBy: ['id' => 'ASC']), JSON_THROW_ON_ERROR) . PHP_EOL;
 
-$cheapest = $active->page(new PageRequest(page: 1, perPage: 2, orderBy: ['price' => 'ASC']));
+$cheapest = $items->page(new PageRequest(page: 1, perPage: 2, orderBy: ['price' => 'ASC']));
 echo 'Cheapest ' . count($cheapest->items) . ' of ' . $cheapest->total . ': '
     . implode(', ', array_column($cheapest->items, 'sku')) . PHP_EOL;
 $db->close();

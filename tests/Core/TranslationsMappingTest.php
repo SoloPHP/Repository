@@ -56,7 +56,8 @@ final class TranslationsMappingTest extends TestCase
         yield 'invalid locale column' => [['localeColumn' => 'locale DESC']];
         yield 'same key and locale column' => [['foreignKey' => 'locale']];
         yield 'empty columns' => [['columns' => []]];
-        yield 'numeric column key' => [['columns' => [Types::STRING]]];
+        yield 'column that is not a name' => [['columns' => [5]]];
+        yield 'column named twice' => [['columns' => ['name', 'name' => Types::TEXT]]];
         yield 'invalid translated column' => [['columns' => ['name.title' => Types::STRING]]];
         yield 'foreign key as translated column' => [['columns' => ['product_id' => Types::STRING]]];
         yield 'locale as translated column' => [['columns' => ['locale' => Types::STRING]]];

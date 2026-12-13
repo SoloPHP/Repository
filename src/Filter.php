@@ -15,7 +15,7 @@ use Solo\Repository\Internal\Identifier;
 final readonly class Filter
 {
     /**
-     * @param non-empty-list<array<string, mixed>|self> $parts
+     * @param list<array<string, mixed>|self> $parts Empty only for all() of nothing.
      */
     private function __construct(
         /** @internal */
@@ -29,13 +29,15 @@ final readonly class Filter
     ) {
     }
 
-    /** @param array<string, mixed>|self ...$parts */
+    /**
+     * Every part holds. Without parts nothing is asked, as with empty criteria: a read sees every
+     * visible row, and a write, which requires a filter, rejects it. So conditions collected into
+     * a list need no guard for the list being empty.
+     *
+     * @param array<string, mixed>|self ...$parts
+     */
     public static function all(array|self ...$parts): self
     {
-        if ($parts === []) {
-            throw new InvalidArgumentException('Filter::all() requires at least one part.');
-        }
-
         return new self(FilterOperator::All, array_values($parts));
     }
 

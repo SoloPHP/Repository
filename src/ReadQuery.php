@@ -79,9 +79,10 @@ final readonly class ReadQuery
     }
 
     /**
-     * The same read as a locking one: find(), findOneBy(), findBy(), rows(), exists() and
-     * iterateById() run SELECT ... FOR UPDATE and lock the rows they read until the surrounding
-     * transaction ends; outside a transaction they throw LogicException. A locking read never
+     * The same read as a locking one: find(), findOrFail(), findMany(), findOneBy(), findBy(),
+     * rows(), pluck(), value(), exists() and iterateById() run SELECT ... FOR UPDATE and lock the
+     * rows they read until the surrounding transaction ends; outside a transaction they throw
+     * LogicException. A locking read never
      * answers from the snapshot of a REPEATABLE READ transaction: MySQL reads the latest
      * committed rows, while PostgreSQL, and MariaDB with innodb_snapshot_isolation (its default
      * since 11.6), reject a row changed since the snapshot as a serialization failure. The lock
@@ -126,6 +127,53 @@ final readonly class ReadQuery
         }
 
         return $this->findOneBy([$key => $normalized]) ?? throw new RecordNotFoundException($this->mapping->table, $id);
+    }
+
+    /**
+     * The entities with these IDs that the read sees, by ID: an ID without a visible row has no
+     * entry, and an ID given twice has one. Any number of IDs is read, in statements of at most
+     * 5000, each within the parameter limit. Integer keys come in ascending order; other keys in
+     * the order of the database within a statement. As find() does, it rejects an ID the type of
+     * the key rejects. An integer key, or a string key that is a canonical integer such as "7",
+     * is an integer array key, as PHP has it.
+     *
+     * @param list<int|string> $ids
+     * @return array<T>
+     */
+    public function findMany(array $ids): array
+    {
+        $key = $this->mapping->requirePrimaryKey('findMany()');
+        $this->mapping->requireHydrator('Reading entities');
+        if ($this->locked) {
+            $this->db->assertTransaction();
+        }
+        $mapper = $this->executor->mapper();
+        $ids = array_values($mapper->ids($ids));
+        $loader = new RelationLoader($this->db);
+        $loads = $loader->prepare($this->mapping, $this->loads, $this->executor->locale());
+        if ($ids === []) {
+            return [];
+        }
+        // Ascending keys keep one lock order across the statements of a locking read.
+        if ($mapper->keyType() === KeyType::Integer) {
+            sort($ids);
+        }
+
+        // Beside its keys a statement binds what the read itself does, such as a locale.
+        $reserved = Database::boundCount($this->executor->selectAll([], [$key => 'ASC']));
+        $records = [];
+        foreach (array_chunk($ids, $this->db->keyBatchSize($reserved)) as $chunk) {
+            $query = $this->executor->selectAll([$key . ' IN' => $chunk], [$key => 'ASC']);
+            array_push($records, ...$this->executor->records($query));
+        }
+        $loader->load($this->executor, $records, $loads);
+
+        $entities = [];
+        foreach ($records as $record) {
+            $entities[$mapper->rowId($record->row[$key])] = $record->entity;
+        }
+
+        return $entities;
     }
 
     /**
@@ -266,6 +314,37 @@ final readonly class ReadQuery
         }
 
         return $this->executor->convertedRows($query);
+    }
+
+    /**
+     * The values of one field over the matching rows, converted by the field type: rows() of a
+     * single column, without the row around each value.
+     *
+     * @param array<string, mixed>|Filter $criteria
+     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
+     * @return list<mixed>
+     */
+    public function pluck(
+        string $field,
+        array|Filter $criteria = [],
+        array $orderBy = [],
+        ?int $limit = null,
+        int $offset = 0,
+    ): array {
+        return array_column($this->rows([$field], $criteria, $orderBy, $limit, $offset), $field);
+    }
+
+    /**
+     * The field of the first matching row in the order given, converted by the field type. NULL
+     * is the answer both when no row matches and when the field of that row is NULL: exists()
+     * tells them apart.
+     *
+     * @param array<string, mixed>|Filter $criteria
+     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
+     */
+    public function value(string $field, array|Filter $criteria = [], array $orderBy = []): mixed
+    {
+        return $this->rows([$field], $criteria, $orderBy, 1)[0][$field] ?? null;
     }
 
     /**

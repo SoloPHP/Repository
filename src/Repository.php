@@ -69,6 +69,140 @@ readonly class Repository
         return $this->read()->with($relations);
     }
 
+    /**
+     * read()->withVisibility(): the same reads over the deleted rows, or over all of them.
+     *
+     * @return ReadQuery<T>
+     */
+    final public function withVisibility(Visibility $visibility): ReadQuery
+    {
+        return $this->read()->withVisibility($visibility);
+    }
+
+    /**
+     * read()->forUpdate(): the same reads, locking the rows they read (ReadQuery::forUpdate()).
+     *
+     * @return ReadQuery<T>
+     */
+    final public function forUpdate(): ReadQuery
+    {
+        return $this->read()->forUpdate();
+    }
+
+    /**
+     * The reads of read() with its settings, for a read that changes none of them: the active
+     * rows, no locale beyond the mapping's default, no relations and no lock.
+     *
+     * @return T|null
+     */
+    final public function find(int|string $id): ?object
+    {
+        return $this->read()->find($id);
+    }
+
+    /**
+     * @return T
+     * @throws RecordNotFoundException When no active row has the ID.
+     */
+    final public function findOrFail(int|string $id): object
+    {
+        return $this->read()->findOrFail($id);
+    }
+
+    /**
+     * @param list<int|string> $ids
+     * @return array<T> By ID (ReadQuery::findMany()).
+     */
+    final public function findMany(array $ids): array
+    {
+        return $this->read()->findMany($ids);
+    }
+
+    /**
+     * @param array<string, mixed>|Filter $criteria
+     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
+     * @return T|null
+     */
+    final public function findOneBy(array|Filter $criteria, array $orderBy = []): ?object
+    {
+        return $this->read()->findOneBy($criteria, $orderBy);
+    }
+
+    /**
+     * @param array<string, mixed>|Filter $criteria
+     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
+     * @return list<T>
+     */
+    final public function findBy(
+        array|Filter $criteria = [],
+        array $orderBy = [],
+        ?int $limit = null,
+        int $offset = 0,
+    ): array {
+        return $this->read()->findBy($criteria, $orderBy, $limit, $offset);
+    }
+
+    /**
+     * @param array<string, mixed>|Filter $criteria
+     * @return Page<T>
+     */
+    final public function page(PageRequest $request, array|Filter $criteria = []): Page
+    {
+        return $this->read()->page($request, $criteria);
+    }
+
+    /** @param array<string, mixed>|Filter $criteria */
+    final public function exists(array|Filter $criteria = []): bool
+    {
+        return $this->read()->exists($criteria);
+    }
+
+    /** @param array<string, mixed>|Filter $criteria */
+    final public function count(array|Filter $criteria = []): int
+    {
+        return $this->read()->count($criteria);
+    }
+
+    /**
+     * @param list<string> $columns
+     * @param array<string, mixed>|Filter $criteria
+     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
+     * @return list<array<string, mixed>>
+     */
+    final public function rows(
+        array $columns,
+        array|Filter $criteria = [],
+        array $orderBy = [],
+        ?int $limit = null,
+        int $offset = 0,
+    ): array {
+        return $this->read()->rows($columns, $criteria, $orderBy, $limit, $offset);
+    }
+
+    /**
+     * @param array<string, mixed>|Filter $criteria
+     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
+     * @return list<mixed>
+     */
+    final public function pluck(
+        string $field,
+        array|Filter $criteria = [],
+        array $orderBy = [],
+        ?int $limit = null,
+        int $offset = 0,
+    ): array {
+        return $this->read()->pluck($field, $criteria, $orderBy, $limit, $offset);
+    }
+
+    /**
+     * @param array<string, mixed>|Filter $criteria
+     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
+     */
+    final public function value(string $field, array|Filter $criteria = [], array $orderBy = []): mixed
+    {
+        return $this->read()->value($field, $criteria, $orderBy);
+    }
+
     final public function links(string $relation): LinkSet
     {
         return new LinkSet($this->db, $this->mapping, $relation);
@@ -117,6 +251,25 @@ readonly class Repository
         }
 
         return $this->mapper->rowId($id);
+    }
+
+    /**
+     * insertGetId() and a read of the new row by its ID, as the table stores it: with the defaults
+     * of its columns and the generated ID. The read is the one find() makes, except that it also
+     * sees a row inserted as soft-deleted. The insert and the read are two statements: a row that
+     * another writer removes in between is reported as RecordNotFoundException.
+     *
+     * @param array<string, mixed> $data
+     * @return T
+     */
+    final public function create(array $data): object
+    {
+        // A mapping that cannot read the row back says so before anything is inserted.
+        $this->mapping->requirePrimaryKey('create()');
+        $this->mapping->requireHydrator('create()');
+        $id = $this->insertGetId($data);
+
+        return $this->read()->withVisibility(Visibility::All)->findOrFail($id);
     }
 
     /**
@@ -186,9 +339,10 @@ readonly class Repository
         $this->assertUnreserved($row, $this->mapping->softDeleteColumn);
         $row = $this->validateInsert($row);
 
+        // The validated row holds each value as it is bound.
         $updates = [];
-        foreach ($data as $column => $value) {
-            $updates[$column] = [$value, $this->mapping->columnType($column)];
+        foreach (array_keys($data) as $column) {
+            $updates[$column] = [$row[$column], $this->mapping->columnType($column)];
         }
         /** @var non-empty-list<string> $keyColumns */
         $keyColumns = array_keys($key);
@@ -219,10 +373,34 @@ readonly class Repository
      */
     final public function updateBy(array|Filter $criteria, array $patch): int
     {
-        $this->validateColumns($patch);
-        $this->assertUnreserved($patch, $this->mapping->primaryKey, $this->mapping->softDeleteColumn);
+        return $this->executeUpdate($criteria, $this->validatePatch($patch), Visibility::Active);
+    }
 
-        return $this->executeUpdate($criteria, $patch, Visibility::Active);
+    /**
+     * update() and a read of the row, for a caller that goes on with the model: the active row with
+     * the ID as it is after the update, read as find() reads it. RecordNotFoundException tells that
+     * no active row has the ID, which the affected rows of update() do not: MySQL counts none for
+     * a row the patch leaves unchanged. As in findOrFail(), an ID the type of the key rejects is
+     * not found either. The update and the read are two statements: inside a transaction they see
+     * the same row, and outside one a concurrent writer may come between them.
+     *
+     * @param array<string, mixed> $patch
+     * @return T
+     * @throws RecordNotFoundException When no active row has the ID.
+     */
+    final public function updateOrFail(int|string $id, array $patch): object
+    {
+        $key = $this->mapping->requirePrimaryKey('updateOrFail()');
+        $this->mapping->requireHydrator('updateOrFail()');
+        $patch = $this->validatePatch($patch);
+        try {
+            $normalized = $this->mapper->id($id);
+        } catch (InvalidArgumentException) {
+            throw new RecordNotFoundException($this->mapping->table, $id);
+        }
+        $this->executeUpdate([$key => $normalized], $patch, Visibility::Active);
+
+        return $this->read()->findOrFail($id);
     }
 
     final public function delete(int|string $id): int
@@ -270,6 +448,18 @@ readonly class Repository
     final public function purgeBy(array|Filter $criteria): int
     {
         return $this->executeDelete($criteria, Visibility::All);
+    }
+
+    /**
+     * Physically deletes every row of the table, the soft-deleted ones included: the one write
+     * without a filter, named so that no empty criteria can ask for it by accident. It runs
+     * DELETE, not TRUNCATE, so it takes part in a transaction and leaves the ID sequence alone.
+     */
+    final public function purgeAll(): int
+    {
+        return (int) $this->db->connection->createQueryBuilder()
+            ->delete($this->db->quote($this->mapping->table))
+            ->executeStatement();
     }
 
     /**
@@ -373,13 +563,29 @@ readonly class Repository
             }
             $type = $this->mapping->columnType($column);
             if ($value !== null) {
-                FieldValue::assert($column, $type, $value);
+                $accepted = FieldValue::accept($column, $type, $value);
+                // Only a backed enum changes, so a row without one is not copied.
+                if ($accepted !== $value) {
+                    $data[$column] = $accepted;
+                }
             }
         }
         $this->db->assertParameters(count($data));
 
-        /** @var array<string, mixed> $data Every key was checked above; the rows are not copied. */
+        /** @var array<string, mixed> $data Every key was checked above. */
         return $data;
+    }
+
+    /**
+     * @param array<array-key, mixed> $patch
+     * @return array<string, mixed> The patch as it is bound.
+     */
+    private function validatePatch(array $patch): array
+    {
+        $patch = $this->validateColumns($patch);
+        $this->assertUnreserved($patch, $this->mapping->primaryKey, $this->mapping->softDeleteColumn);
+
+        return $patch;
     }
 
     /** @param non-empty-list<array<string, mixed>> $rows Validated rows with the same columns. */
@@ -468,7 +674,9 @@ readonly class Repository
     {
         $condition = (new PredicateCompiler($this->db, $this->mapping, $builder))->compile($criteria);
         if ($condition === true) {
-            throw new InvalidArgumentException('A write requires a nonempty filter; use DBAL for all-row writes.');
+            throw new InvalidArgumentException(
+                'A write requires a nonempty filter; purgeAll() deletes every row, and other all-row writes are SQL.',
+            );
         }
         if ($condition === false) {
             return false;

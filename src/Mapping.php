@@ -11,6 +11,7 @@ use LogicException;
 use Solo\Repository\Internal\Identifier;
 use Solo\Repository\Internal\KeyType;
 use Solo\Repository\Internal\ModelColumns;
+use Solo\Repository\Internal\UnknownName;
 use Solo\Repository\Relations\BelongsTo;
 use Solo\Repository\Relations\Relation;
 
@@ -158,7 +159,9 @@ final readonly class Mapping
     public function columnType(string $column): string
     {
         if (!array_key_exists($column, $this->columns)) {
-            throw new InvalidArgumentException(sprintf('Unknown mapped column "%s".', $column));
+            throw new InvalidArgumentException(
+                UnknownName::message('column', $column, $this->table, array_keys($this->columns)),
+            );
         }
 
         return $this->columns[$column];
@@ -167,7 +170,9 @@ final readonly class Mapping
     public function fieldType(string $field): string
     {
         if (!array_key_exists($field, $this->readColumns)) {
-            throw new InvalidArgumentException(sprintf('Unknown mapped field "%s".', $field));
+            throw new InvalidArgumentException(
+                UnknownName::message('field', $field, $this->table, array_keys($this->readColumns)),
+            );
         }
 
         return $this->readColumns[$field];
@@ -182,7 +187,9 @@ final readonly class Mapping
     public function relation(string $name): Relation
     {
         if (!array_key_exists($name, $this->relations)) {
-            throw new InvalidArgumentException(sprintf('Unknown mapped relation "%s".', $name));
+            throw new InvalidArgumentException(
+                UnknownName::message('relation', $name, $this->table, array_keys($this->relations)),
+            );
         }
 
         return $this->relations[$name];

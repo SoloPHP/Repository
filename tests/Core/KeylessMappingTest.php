@@ -220,7 +220,7 @@ final class KeylessMappingTest extends TestCase
             ['store_id'],
             'Only a mapping without a primary key takes a page order key.',
         ];
-        yield 'unknown column' => [null, ['product_id', 'shelf_id'], 'Unknown mapped column "shelf_id".'];
+        yield 'unknown column' => [null, ['product_id', 'shelf_id'], 'Unknown mapped column "shelf_id" of "stocks".'];
         yield 'repeated column' => [null, ['product_id', 'product_id'], 'A page order key must name each column once.'];
         yield 'keyed by names' => [null, ['first' => 'product_id'], 'A page order key must list column names.'];
         yield 'not a name' => [null, [1], 'A page order key must list column names.'];

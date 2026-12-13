@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.8.0 — unreleased
+
+### Features
+
+- `Repository` reads without `read()`: `find()`, `findOrFail()`, `findMany()`,
+  `findOneBy()`, `findBy()`, `page()`, `exists()`, `count()`, `rows()`, `pluck()` and
+  `value()` are the reads of `read()` with its settings, for a read that changes none of
+  them: the active rows, the mapping's default locale, no relations and no lock.
+  `withVisibility()` and `forUpdate()` join `read()`, `withLocale()` and `with()` as the
+  ways to a `ReadQuery` with other settings. See
+  [Repository and read queries](https://solophp.github.io/Repository/guide/api#repository-and-read-queries).
+- `ReadQuery::findMany()` reads the entities with a list of IDs, keyed by ID. An ID
+  without a visible row has no entry, any number of IDs is read in statements of at most
+  5,000 keys, and the relations of `with()` are loaded for all of them together.
+- `ReadQuery::pluck()` returns the values of one field over the matching rows, and
+  `value()` that field of the first of them: `rows()` of one column without the row
+  around each value.
+- `Repository::create()` inserts a row and returns it read back by its ID, with the
+  generated ID and the defaults of its columns. `updateOrFail()` updates the active row
+  with an ID and returns it, and throws `RecordNotFoundException` when no active row has
+  the ID, which the affected rows of `update()` do not tell. `purgeAll()` physically
+  deletes every row of the table: the one write without a filter. See
+  [Repository writes](https://solophp.github.io/Repository/guide/api#repository-writes).
+- A backed enum case is a value in criteria and in written data, bound as its backing
+  value, for the field types whose values are checked before SQL; the backing value
+  must have the form of the field type. Types that take their values unchanged, such as
+  JSON and custom types, receive the case itself. A model built by `Mapping::of()` reads
+  such a column as the case, so its property is written and compared without `->value`.
+  See [Criteria and Filter](https://solophp.github.io/Repository/guide/api#criteria-and-filter).
+- `Translations` takes its columns as a list of names, each read as a string:
+  `new Translations('product_translations', 'product_id', ['name', 'description'])`.
+  The map of names to types still works, one array may mix the two forms, and `$columns`
+  always holds the map. See
+  [Translation metadata and locale](https://solophp.github.io/Repository/guide/api#translation-metadata-and-locale).
+- `TransactionManager::isActive()` tells whether the connection is inside a transaction,
+  whoever began it.
+
+### Behavior changes
+
+- `Repository` declares sixteen new final public methods: `find`, `findOrFail`,
+  `findMany`, `findOneBy`, `findBy`, `page`, `exists`, `count`, `rows`, `pluck`, `value`,
+  `withVisibility`, `forUpdate`, `create`, `updateOrFail` and `purgeAll`. PHP refuses to
+  load a typed repository that declares a method of one of these names: rename it, or
+  drop it where it did what the inherited method does. See
+  [Typed repositories](https://solophp.github.io/Repository/guide/api#typed-repositories).
+- `Filter::all()` without parts no longer throws. It asks nothing, as empty criteria do:
+  a read sees every visible row, and a write rejects it as an empty filter.
+  `Filter::any()` without parts still throws.
+- The message for an unknown column, field or relation names the table of the mapping
+  and, when one of its names is a likely misspelling away, that name:
+  `Unknown mapped column "prise" of "products"; did you mean "price"?`, where it was
+  `Unknown mapped column "prise".`. See
+  [Errors and supported boundaries](https://solophp.github.io/Repository/guide/api#errors-and-supported-boundaries).
+- A write without a filter is rejected with
+  `A write requires a nonempty filter; purgeAll() deletes every row, and other all-row writes are SQL.`,
+  where the message ended in `use DBAL for all-row writes.`.
+
 ## 1.7.0 — 2026-11-23
 
 ### Features

@@ -29,4 +29,13 @@ final readonly class TransactionManager
     {
         return $this->connection->transactional(static fn () => $operation());
     }
+
+    /**
+     * Whether the connection is inside a transaction, whoever began it: for an operation that must
+     * own its commit, such as one whose effects outside the database cannot be rolled back.
+     */
+    public function isActive(): bool
+    {
+        return $this->connection->isTransactionActive();
+    }
 }

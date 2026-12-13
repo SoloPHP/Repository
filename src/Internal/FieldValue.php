@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Internal;
 
+use BackedEnum;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use Stringable;
@@ -17,6 +18,10 @@ use Stringable;
  * to DBAL unchanged: it rejects mistyped dates, intervals and bcmath numbers itself, while JSON,
  * binary and custom types take their values as they are.
  *
+ * A backed enum stands for its backing value where the type has a rule, so a case is bound as the
+ * integer or string a model built by Mapping::of() reads it from. A type without a rule keeps the
+ * case itself: a custom type may be the one that converts it.
+ *
  * @internal
  */
 final class FieldValue
@@ -27,9 +32,37 @@ final class FieldValue
         return preg_match('/\A(?:0|-?[1-9][0-9]*)\z/', $value) === 1;
     }
 
+    /**
+     * The value to bind for the field: the backing value of a backed enum where the type has a rule,
+     * and the value itself otherwise, checked by assert().
+     */
+    public static function accept(string $field, string $type, mixed $value): mixed
+    {
+        if ($value instanceof BackedEnum && self::rule($type, $value->value) !== null) {
+            $value = $value->value;
+        }
+        self::assert($field, $type, $value);
+
+        return $value;
+    }
+
     public static function assert(string $field, string $type, mixed $value): void
     {
-        [$valid, $expected] = match ($type) {
+        [$valid, $expected] = self::rule($type, $value) ?? [true, ''];
+
+        if (!$valid) {
+            throw new InvalidArgumentException(sprintf('Field "%s" requires %s.', $field, $expected));
+        }
+    }
+
+    /**
+     * Whether the value has the form of the type and what that form is, or NULL for a type without a rule.
+     *
+     * @return array{bool, string}|null
+     */
+    private static function rule(string $type, mixed $value): ?array
+    {
+        return match ($type) {
             Types::SMALLINT, Types::INTEGER, Types::BIGINT => [
                 is_int($value) || (
                     is_string($value)
@@ -60,11 +93,7 @@ final class FieldValue
             Types::ENUM => [is_string($value) || $value instanceof Stringable, 'a string or a Stringable'],
             // DBAL turns anything but an array into NULL.
             Types::SIMPLE_ARRAY => [is_array($value), 'an array'],
-            default => [true, ''],
+            default => null,
         };
-
-        if (!$valid) {
-            throw new InvalidArgumentException(sprintf('Field "%s" requires %s.', $field, $expected));
-        }
     }
 }

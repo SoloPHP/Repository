@@ -2,8 +2,8 @@
 
 Solo Repository maps tables to ordinary PHP objects and provides reusable reads,
 explicit writes, translations, and batch-loaded relations. Define a `Mapping`,
-compose a `Repository` with a DBAL `Connection`, and query through `ReadQuery`.
-Models can be mutable or immutable.
+compose a `Repository` with a DBAL `Connection`, and read through it, or through
+a `ReadQuery` when a read needs other settings. Models can be mutable or immutable.
 
 ## Install
 
@@ -63,12 +63,24 @@ $products = new Repository($db, new Mapping(
 ```php
 $id = $products->insertGetId(['sku' => 'CHAIR', 'price' => '49.90']);
 $affected = $products->update($id, ['price' => '59.90']);
-$product = $products->read()->find($id); // Read explicitly when you need a model.
+$product = $products->find($id); // Read explicitly when you need a model.
 ```
 
 `insert`, `insertMany`, `update`, and deletion methods return affected rows.
 `insertGetId` returns the primary key. Missing records return `null` from `find`
-and `findOneBy`; updates do not throw solely because no record matched.
+and `findOneBy`; `update` does not throw solely because no record matched.
+
+Two writes are named for returning the model, each a write and a read of the row
+by its ID:
+
+```php
+$product = $products->create(['sku' => 'TABLE', 'price' => '199.90']);
+$product = $products->updateOrFail($product->id, ['price' => '179.90']);
+```
+
+`create()` returns the new row as the table stores it, with its generated ID and
+column defaults. `updateOrFail()` returns the active row after the update and
+throws `RecordNotFoundException` when no active row has the ID.
 
 For an ID from outside, such as a route parameter, `findOrFail()` throws
 `RecordNotFoundException` instead, also for an ID the type of the key rejects, such as
@@ -81,18 +93,25 @@ use Solo\Repository\Filter;
 use Solo\Repository\Like;
 use Solo\Repository\PageRequest;
 
-$query = $products->read();
-$page = $query->page(
+$page = $products->page(
     new PageRequest(page: 3, perPage: 20, orderBy: ['price' => 'ASC']),
     Filter::any(['price >=' => '100.00'], ['sku IN' => ['CHAIR', 'TABLE']]),
 );
-$found = $query->findBy(['sku LIKE' => Like::contains($search)], ['sku' => 'ASC'], limit: 20);
-$rows = $query->rows(['id', 'sku'], orderBy: ['id' => 'ASC']);
+$found = $products->findBy(['sku LIKE' => Like::contains($search)], ['sku' => 'ASC'], limit: 20);
+$byId = $products->findMany([1, 2, 3]); // Product by ID; an ID without a row has no entry
+$rows = $products->rows(['id', 'sku'], orderBy: ['id' => 'ASC']);
+$skus = $products->pluck('sku', orderBy: ['sku' => 'ASC']);
 
-foreach ($query->iterateById(batchSize: 500) as $product) {
+foreach ($products->read()->iterateById(batchSize: 500) as $product) {
     // Export one model at a time; completed owner batches are released.
 }
 ```
+
+The repository's own read methods use the default settings: the active rows,
+the mapping's default locale, no relations and no lock. `read()` returns the
+same reads as a `ReadQuery`, and `withLocale()`, `with()`, `withVisibility()`
+and `forUpdate()` return one with that setting changed; a query keeps its
+settings and can be reused.
 
 `page()` returns the items of one page and the number of matching rows on all
 pages. It ends the order with the primary key, so rows with equal prices keep

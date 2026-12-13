@@ -319,17 +319,21 @@ final class PredicateCompilerTest extends TestCase
         self::assertSame([1], $this->executeIds($builder->where($sql)));
     }
 
-    #[DataProvider('emptyGroupConstructors')]
-    public function testAllAndAnyRequireAtLeastOnePart(string $method): void
+    public function testAnyRequiresAtLeastOnePart(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        Filter::$method();
+        Filter::any();
     }
 
-    public static function emptyGroupConstructors(): iterable
+    public function testAllOfNothingAsksNothing(): void
     {
-        yield 'all' => ['all'];
-        yield 'any' => ['any'];
+        self::assertTrue($this->compiler($this->builder())->compile(Filter::all()));
+        self::assertTrue($this->compiler($this->builder())->compile(Filter::all(Filter::all(), [])));
+        self::assertFalse($this->compiler($this->builder())->compile(Filter::not(Filter::all())));
+        self::assertSame(
+            $this->compiler($this->builder())->compile(['enabled' => true]),
+            $this->compiler($this->builder())->compile(Filter::all(Filter::all(), ['enabled' => true])),
+        );
     }
 
     public function testRepeatedCompilersDoNotOverwriteExistingPlaceholders(): void

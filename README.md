@@ -43,8 +43,9 @@ $products = new Repository($db, Mapping::of(Product::class, table: 'products', t
 $id = $products->insertGetId(['sku' => 'CHAIR', 'price' => '49.90']);
 $products->update($id, ['price' => '59.90']);
 
-$product = $products->read()->find($id); // Product|null
-$page = $products->read()->page(new PageRequest(1, 20, ['price' => 'ASC']), ['price >=' => '50.00']);
+$product = $products->find($id); // Product|null
+$cheapest = $products->findBy(['price <' => '100.00'], ['price' => 'ASC'], limit: 10);
+$page = $products->page(new PageRequest(1, 20, ['price' => 'ASC']), ['price >=' => '50.00']);
 // $page->items, and $page->total of every matching product
 ```
 
