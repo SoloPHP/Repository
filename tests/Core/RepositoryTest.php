@@ -544,7 +544,7 @@ final class RepositoryTest extends SqliteTestCase
         (new Repository(Database::fromDbal($connection, parameterLimit: 2), $this->mapping()))->lockForUpdate([3, 1, 2]);
 
         // DBAL expands each key list into one placeholder per key when it executes the statement.
-        $sql = 'SELECT "id" FROM "items" WHERE "id" IN (:dcValue1) ORDER BY "id" FOR UPDATE';
+        $sql = 'SELECT "id" FROM "items" WHERE "id" IN (:br_keys) ORDER BY "id" FOR UPDATE';
         self::assertSame([
             [$sql, [[1, 2]], [ArrayParameterType::INTEGER]],
             [$sql, [[3]], [ArrayParameterType::INTEGER]],

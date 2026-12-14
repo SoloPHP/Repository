@@ -282,7 +282,6 @@ final class TranslationStoreTest extends SqliteTestCase
             columns: ['key' => Types::STRING],
             hydrate: static fn (array $row): object => (object) $row,
             primaryKey: 'key',
-            generatedId: false,
             translations: new Translations('group', 'order', ['select'], 'en', 'where'),
         ));
         $this->log->reset();
@@ -308,7 +307,6 @@ final class TranslationStoreTest extends SqliteTestCase
             table: 'owners',
             columns: ['id' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
-            generatedId: false,
             translations: new Translations('owner_translations', 'owner_id', ['name'], 'en'),
         ));
         $store = $repository->translations();

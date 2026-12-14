@@ -14,6 +14,7 @@ use UnexpectedValueException;
 /** @internal */
 final readonly class PrimaryKey
 {
+    public string $table;
     public string $column;
     public string $type;
     public KeyType $family;
@@ -22,6 +23,7 @@ final readonly class PrimaryKey
     /** @param Mapping<object> $mapping */
     public function __construct(Mapping $mapping, private Sql $sql, ?Type $resolved = null)
     {
+        $this->table = $mapping->table;
         $this->column = $mapping->requirePrimaryKey('Normalizing IDs');
         $this->type = $mapping->columnType($this->column);
         $this->family = KeyType::of($this->type) ?? throw new UnexpectedValueException('Unsupported primary key type.');

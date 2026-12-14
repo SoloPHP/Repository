@@ -4,12 +4,8 @@ declare(strict_types=1);
 
 namespace Solo\Repository;
 
-use DateTime;
-use DateTimeImmutable;
-use DateTimeZone;
 use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\DBAL\Result;
-use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use Solo\Repository\Internal\Dialect;
@@ -49,12 +45,12 @@ readonly class Repository extends ReadQuery
 
     final public function links(string $relation): LinkSet
     {
-        return new LinkSet($this->db, $this->mapper, $relation);
+        return new LinkSet($this->mapper, $relation);
     }
 
     final public function translations(): TranslationStore
     {
-        return new TranslationStore($this->db, $this->mapper);
+        return new TranslationStore($this->mapper);
     }
 
     /** @param array<string, mixed> $data */
@@ -224,12 +220,7 @@ readonly class Repository extends ReadQuery
             return $this->executeDelete($criteria, Visibility::Active);
         }
 
-        $now = new DateTimeImmutable('now', new DateTimeZone('UTC'));
-        $value = in_array(
-            $this->mapping->columnType($column),
-            [Types::DATETIME_MUTABLE, Types::DATETIMETZ_MUTABLE],
-            true,
-        ) ? DateTime::createFromImmutable($now) : $now;
+        $value = SoftDelete::now($this->mapping->columnType($column));
 
         return $this->executeUpdate($criteria, [$column => $value], Visibility::Active);
     }
@@ -276,8 +267,9 @@ readonly class Repository extends ReadQuery
             $query = $this->sql->builder()
                 ->select($key)
                 ->from($this->sql->quote($this->mapping->table))
+                ->where($this->sql->keysIn($key))
                 ->orderBy($key);
-            $query->where($this->sql->inList($query, $key, $primary->type, $chunk));
+            $this->sql->bindKeys($query, $primary->type, $chunk);
             $this->sql->fetch($query, static fn (Result $result) => $result->fetchFirstColumn(), locked: true);
         }
     }
@@ -370,7 +362,7 @@ readonly class Repository extends ReadQuery
 
     private function insertQuery(): Insert
     {
-        return new Insert($this->db, $this->mapping->table, $this->mapping->columns, $this->mapping->primaryKey);
+        return new Insert($this->sql, $this->mapping->table, $this->mapping->columns, $this->mapping->primaryKey);
     }
 
     /**
@@ -425,10 +417,7 @@ readonly class Repository extends ReadQuery
             return false;
         }
         $builder->where($condition);
-        $visible = SoftDelete::condition($this->mapping, $visibility, $this->sql->quote(...));
-        if ($visible !== null) {
-            $builder->andWhere($visible);
-        }
+        SoftDelete::restrict($builder, $this->mapping, $visibility, $this->sql->quote(...));
 
         return true;
     }

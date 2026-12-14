@@ -37,6 +37,7 @@ trait RecordsStatements
                 $rows = array_shift($answers) ?? [];
                 $result = $this->createStub(Result::class);
                 $result->method('fetchAllAssociative')->willReturn($rows);
+                $result->method('fetchFirstColumn')->willReturn(array_map(current(...), $rows));
                 $result->method('fetchNumeric')->willReturn($rows === [] ? false : array_values($rows[0]));
                 $result->method('fetchOne')->willReturn($rows === [] ? false : 1);
 

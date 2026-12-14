@@ -120,18 +120,17 @@ final class LikeTest extends SqliteTestCase
         ), 'id'));
         self::assertStringContainsString(") LIKE ? ESCAPE '\\'", $this->log->queries[0]['sql']);
 
-        $read = $this->items;
-        self::assertSame([3], array_column($read->where(Filter::related('tags', [
+        self::assertSame([3], array_column($this->items->where(Filter::related('tags', [
             'label LIKE' => Like::endsWith('_50%'),
         ]))->rows(['id']), 'id'));
-        self::assertSame([3, 4], array_column($read->where(Filter::related('tags', [
+        self::assertSame([3, 4], array_column($this->items->where(Filter::related('tags', [
             'label LIKE' => '%_50%',
         ]))->rows(['id'], ['id' => 'ASC']), 'id'));
 
         self::assertSame(1, $this->items->updateBy(['code LIKE' => Like::startsWith('C:\\')], ['code' => 'moved']));
         self::assertSame(1, $this->items->deleteBy(['code LIKE' => Like::contains('_')]));
-        self::assertSame([1, 2, 4, 5, 6, 7], array_column($read->rows(['id'], orderBy: ['id' => 'ASC']), 'id'));
-        self::assertSame('moved', $read->find(5)->code);
+        self::assertSame([1, 2, 4, 5, 6, 7], array_column($this->items->rows(['id'], orderBy: ['id' => 'ASC']), 'id'));
+        self::assertSame('moved', $this->items->find(5)->code);
     }
 
     /** @param Closure(Repository): mixed $call */

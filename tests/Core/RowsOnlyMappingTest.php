@@ -61,17 +61,16 @@ final class RowsOnlyMappingTest extends SqliteTestCase
     {
         self::assertNull(self::linkMapping()->hydrate);
 
-        $read = $this->links;
         self::assertSame(
             [['category_id' => 10, 'is_primary' => true], ['category_id' => 20, 'is_primary' => false]],
-            $read->where(['product_id IN' => [1, 3]])->rows(['category_id', 'is_primary'], ['category_id' => 'ASC']),
+            $this->links->where(['product_id IN' => [1, 3]])->rows(['category_id', 'is_primary'], ['category_id' => 'ASC']),
         );
-        self::assertSame(2, $read->where(['category_id' => 20])->count());
-        self::assertTrue($read->where(['product_id' => 2])->exists());
-        self::assertSame(50, $read->sum('category_id'));
+        self::assertSame(2, $this->links->where(['category_id' => 20])->count());
+        self::assertTrue($this->links->where(['product_id' => 2])->exists());
+        self::assertSame(50, $this->links->sum('category_id'));
         self::assertSame(
             [1, 2],
-            array_map('intval', $read->where(['category_id' => 20])->dbalQuery('pc')
+            array_map('intval', $this->links->where(['category_id' => 20])->dbalQuery('pc')
                 ->select('pc.product_id')
                 ->orderBy('pc.product_id')
                 ->fetchFirstColumn()),
@@ -81,7 +80,7 @@ final class RowsOnlyMappingTest extends SqliteTestCase
         self::assertSame(1, $this->links->deleteBy(['product_id' => 2]));
         self::assertSame(
             [['product_id' => 1, 'category_id' => 10], ['product_id' => 1, 'category_id' => 20]],
-            $read->where(['is_primary' => true])->rows(['product_id', 'category_id'], ['category_id' => 'ASC']),
+            $this->links->where(['is_primary' => true])->rows(['product_id', 'category_id'], ['category_id' => 'ASC']),
         );
     }
 

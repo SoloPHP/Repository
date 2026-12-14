@@ -1070,7 +1070,6 @@ final class SyntaxDatabaseTest extends DatabaseTestCase
             table: 'repo_syntax_tokens',
             columns: ['id' => Types::GUID, 'label' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
-            generatedId: false,
         ));
         $lower = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
         $upper = 'B1FFCD00-AD1C-4F09-AC7E-7CC0CE491B22';
@@ -1424,7 +1423,7 @@ final class SyntaxDatabaseTest extends DatabaseTestCase
         // Two locales and two keys fill a statement of four parameters.
         self::assertSame(
             [['uk', 'en', $first, $second], ['uk', 'en', $third, $third + 1000]],
-            array_map(static fn(array $query): array => array_values($query['params']), $this->log->queries),
+            $this->log->boundValues(),
         );
 
         self::assertThrows(
@@ -1487,7 +1486,6 @@ final class SyntaxDatabaseTest extends DatabaseTestCase
             columns: ['code' => Types::STRING, 'label' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
             primaryKey: 'code',
-            generatedId: false,
         );
     }
 

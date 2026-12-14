@@ -65,13 +65,11 @@ final class AggregateTest extends SqliteTestCase
 
     public function testSumIsConvertedByTheFieldTypeAndCoversOnlyVisibleRows(): void
     {
-        $query = $this->items;
-
-        self::assertSame(7, $query->sum('quantity'));
-        self::assertSame('11', $query->sum('price'));
-        self::assertSame(14, $query->withVisibility(Visibility::All)->sum('quantity'));
-        self::assertSame(2, $query->where(['created_at <' => new DateTimeImmutable('2026-02-01')])->sum('quantity'));
-        self::assertSame(2, $query->where(Filter::related('tags', ['slug' => 'sale']))->sum('quantity'));
+        self::assertSame(7, $this->items->sum('quantity'));
+        self::assertSame('11', $this->items->sum('price'));
+        self::assertSame(14, $this->items->withVisibility(Visibility::All)->sum('quantity'));
+        self::assertSame(2, $this->items->where(['created_at <' => new DateTimeImmutable('2026-02-01')])->sum('quantity'));
+        self::assertSame(2, $this->items->where(Filter::related('tags', ['slug' => 'sale']))->sum('quantity'));
         self::assertCount(5, $this->log->queries);
     }
 
@@ -83,15 +81,13 @@ final class AggregateTest extends SqliteTestCase
 
     public function testMinAndMaxAreConvertedAndNullWhenNothingMatches(): void
     {
-        $query = $this->items;
-
-        self::assertSame(2, $query->min('quantity'));
-        self::assertSame(7, $query->withVisibility(Visibility::All)->max('quantity'));
-        $latest = $query->max('created_at');
+        self::assertSame(2, $this->items->min('quantity'));
+        self::assertSame(7, $this->items->withVisibility(Visibility::All)->max('quantity'));
+        $latest = $this->items->max('created_at');
         self::assertInstanceOf(DateTimeImmutable::class, $latest);
         self::assertSame('2026-03-01 09:30:00', $latest->format('Y-m-d H:i:s'));
-        self::assertNull($query->where(['id' => 999])->max('quantity'));
-        self::assertNull($query->where(['id IN' => []])->min('created_at'));
+        self::assertNull($this->items->where(['id' => 999])->max('quantity'));
+        self::assertNull($this->items->where(['id IN' => []])->min('created_at'));
     }
 
     public function testAggregatesResolveTranslatedFieldsWithTheQueryLocale(): void

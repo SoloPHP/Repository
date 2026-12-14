@@ -104,12 +104,7 @@ final readonly class Database implements TransactionManager
      */
     public function execute(string $sql, array $params = [], array $types = []): int
     {
-        $this->sql->assertParameters(count($params));
-
-        return Session::run(
-            $this->connection,
-            fn () => (int) $this->connection->executeStatement($sql, $params, self::types($types, $params)),
-        );
+        return $this->sql->statement($sql, $params, self::types($types, $params));
     }
 
     /**
@@ -119,7 +114,7 @@ final readonly class Database implements TransactionManager
      */
     public function transaction(Closure $operation): mixed
     {
-        return Session::transaction($this->connection, $operation);
+        return $this->sql->transaction($operation);
     }
 
     public function inTransaction(): bool
@@ -136,13 +131,7 @@ final readonly class Database implements TransactionManager
      */
     private function fetch(string $sql, array $params, array $types, Closure $read): mixed
     {
-        $this->sql->assertParameters(count($params));
-
-        return Session::read(
-            $this->connection,
-            fn () => $this->connection->executeQuery($sql, $params, self::types($types, $params)),
-            $read,
-        );
+        return $this->sql->query($sql, $params, self::types($types, $params), $read);
     }
 
     /**

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Tests\Database;
 
-use Closure;
 use Doctrine\DBAL\Exception\DeadlockException;
 use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
@@ -25,12 +24,15 @@ use Solo\Repository\Relations\BelongsToMany;
 use Solo\Repository\Relations\HasMany;
 use Solo\Repository\Relations\HasOne;
 use Solo\Repository\Repository;
+use Solo\Repository\Tests\Fixtures\RelationModels;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
 use WeakReference;
 
 final class RelationsDatabaseTest extends DatabaseTestCase
 {
+    use RelationModels;
+
     private Repository $items;
     private Mapping $categories;
     private Mapping $profiles;
@@ -563,7 +565,6 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             ['code' => Types::STRING],
             self::model(...),
             primaryKey: 'code',
-            generatedId: false,
             relations: ['stocks' => new HasMany(
                 static fn(): Mapping => $stockMapping,
                 'currency_code',
@@ -916,43 +917,5 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             $this->log->statements(),
             static fn(string $sql): bool => preg_match('/^(INSERT|UPDATE|DELETE) /', $sql) === 1,
         ));
-    }
-
-    private static function model(array $row): object
-    {
-        return new class ($row) {
-            private array $relations = [];
-
-            public function __construct(private readonly array $row)
-            {
-            }
-
-            public function value(string $name): mixed
-            {
-                return $this->row[$name];
-            }
-
-            public function relation(string $name): mixed
-            {
-                return $this->relations[$name];
-            }
-
-            public function with(string $name, mixed $value): self
-            {
-                $copy = clone $this;
-                $copy->relations[$name] = $value;
-                return $copy;
-            }
-        };
-    }
-
-    private static function assign(string $name): Closure
-    {
-        return static fn(object $owner, mixed $value): object => $owner->with($name, $value);
-    }
-
-    private static function ids(array $models): array
-    {
-        return array_map(static fn(object $model): int|string => $model->value('id'), $models);
     }
 }

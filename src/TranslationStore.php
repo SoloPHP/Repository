@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Solo\Repository;
 
+use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
@@ -24,9 +25,9 @@ final readonly class TranslationStore
      * @internal Obtain translation stores from Repository::translations().
      * @param RowMapper<object> $mapper
      */
-    public function __construct(private Database $db, private RowMapper $mapper)
+    public function __construct(private RowMapper $mapper)
     {
-        $this->sql = $db->sql;
+        $this->sql = $mapper->sql;
         $mapping = $mapper->mapping;
         $this->translations = $mapping->translations
             ?? throw new LogicException('A translation store requires translation metadata.');
@@ -39,8 +40,13 @@ final readonly class TranslationStore
         $id = $this->key->normalize($id);
         $locale = (new Locale($locale))->locale;
         $sql = 'SELECT ' . $this->fieldList() . $this->fromLocale();
-        $row = $this->db->fetchOne($sql, [$id, $locale], [$this->key->type, Types::STRING]);
-        if ($row === null) {
+        $row = $this->sql->query(
+            $sql,
+            [$id, $locale],
+            [$this->key->type, Types::STRING],
+            static fn (Result $result) => $result->fetchAssociative(),
+        );
+        if ($row === false) {
             return null;
         }
 
@@ -64,7 +70,12 @@ final readonly class TranslationStore
             . ' FROM ' . $this->sql->quote($this->translations->table)
             . ' WHERE ' . $this->sql->quote($this->translations->foreignKey) . ' = ?'
             . ' ORDER BY ' . $locale;
-        $rows = $this->db->fetchAll($sql, [$id], [$this->key->type]);
+        $rows = $this->sql->query(
+            $sql,
+            [$id],
+            [$this->key->type],
+            static fn (Result $result) => $result->fetchAllAssociative(),
+        );
 
         $translations = [];
         foreach ($rows as $row) {
@@ -122,7 +133,7 @@ final readonly class TranslationStore
         $id = $this->key->normalize($id);
         $locale = (new Locale($locale))->locale;
 
-        return $this->db->execute('DELETE' . $this->fromLocale(), [$id, $locale], [$this->key->type, Types::STRING]);
+        return $this->sql->statement('DELETE' . $this->fromLocale(), [$id, $locale], [$this->key->type, Types::STRING]);
     }
 
     private function fromLocale(): string
@@ -184,7 +195,7 @@ final readonly class TranslationStore
             $rows[] = [$owner => $id, $language => $locale] + $values;
         }
 
-        return (new Insert($this->db, $this->translations->table, $types))->upsert(
+        return (new Insert($this->sql, $this->translations->table, $types))->upsert(
             $rows,
             [$owner, $language],
             $update ? $values : [],

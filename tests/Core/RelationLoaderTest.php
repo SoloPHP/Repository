@@ -16,6 +16,7 @@ use Solo\Repository\Relations\BelongsToMany;
 use Solo\Repository\Relations\HasMany;
 use Solo\Repository\Relations\HasOne;
 use Solo\Repository\Repository;
+use Solo\Repository\Tests\Fixtures\RelationModels;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
 use UnexpectedValueException;
@@ -23,6 +24,8 @@ use WeakReference;
 
 final class RelationLoaderTest extends SqliteTestCase
 {
+    use RelationModels;
+
     private Mapping $categories;
     private Mapping $profiles;
     private Mapping $notes;
@@ -132,12 +135,12 @@ final class RelationLoaderTest extends SqliteTestCase
             new Load('tags', orderBy: ['name' => 'ASC']),
         ])->all(orderBy: ['id' => 'ASC']);
 
-        self::assertSame([1, 2, 3, 4], $this->ids($items));
+        self::assertSame([1, 2, 3, 4], self::ids($items));
         self::assertCount(6, $this->log->statements());
         self::assertSame(10, $items[0]->relation('category')->value('id'));
         self::assertSame('One', $items[0]->relation('profile')->value('label'));
-        self::assertSame([22, 21], $this->ids($items[0]->relation('notes')));
-        self::assertSame([102, 103, 101], $this->ids($items[0]->relation('tags')));
+        self::assertSame([22, 21], self::ids($items[0]->relation('notes')));
+        self::assertSame([102, 103, 101], self::ids($items[0]->relation('tags')));
         self::assertNull($items[2]->relation('category'));
         self::assertNull($items[3]->relation('category'));
         self::assertNull($items[3]->relation('profile'));
@@ -201,13 +204,11 @@ final class RelationLoaderTest extends SqliteTestCase
                 $hydrations++;
                 return self::model($row);
             },
-            generatedId: false,
         );
         $owners = new Repository($this->db, new Mapping(
             'case_owners',
             ['id' => Types::STRING, 'parent_id' => Types::STRING],
             self::model(...),
-            generatedId: false,
             relations: [
                 'parent' => new BelongsTo(static fn(): Mapping => $parents, 'parent_id', self::assign('parent')),
             ],
@@ -231,9 +232,9 @@ final class RelationLoaderTest extends SqliteTestCase
             new Load('tags', criteria: ['enabled' => false]),
         ])->all(orderBy: ['id' => 'ASC']);
 
-        self::assertSame([1, 2, 3, 4], $this->ids($items));
-        self::assertSame([22], $this->ids($items[0]->relation('notes')));
-        self::assertSame([103], $this->ids($items[0]->relation('tags')));
+        self::assertSame([1, 2, 3, 4], self::ids($items));
+        self::assertSame([22], self::ids($items[0]->relation('notes')));
+        self::assertSame([103], self::ids($items[0]->relation('tags')));
         self::assertSame([], $items[1]->relation('tags'));
         self::assertSame([], $items[3]->relation('tags'));
     }
@@ -245,8 +246,8 @@ final class RelationLoaderTest extends SqliteTestCase
             ->where(Filter::related('tags', ['slug' => 'first']))
             ->all();
 
-        self::assertSame([1], $this->ids($items));
-        self::assertSame([101, 102, 103], $this->ids($items[0]->relation('tags')));
+        self::assertSame([1], self::ids($items));
+        self::assertSame([101, 102, 103], self::ids($items[0]->relation('tags')));
     }
 
     public function testOwnerVisibilityDoesNotLeakIntoRelationVisibility(): void
@@ -254,12 +255,12 @@ final class RelationLoaderTest extends SqliteTestCase
         $item = $this->items->with(['category', 'tags'])->withVisibility(Visibility::Deleted)->find(5);
 
         self::assertSame(10, $item->relation('category')->value('id'));
-        self::assertSame([101], $this->ids($item->relation('tags')));
+        self::assertSame([101], self::ids($item->relation('tags')));
         $visible = $this->items->with([
             new Load('category', visibility: Visibility::All),
             new Load('tags', visibility: Visibility::Deleted),
         ])->where(['id IN' => [1, 3]])->all(['id' => 'ASC']);
-        self::assertSame([104], $this->ids($visible[0]->relation('tags')));
+        self::assertSame([104], self::ids($visible[0]->relation('tags')));
         self::assertSame(20, $visible[1]->relation('category')->value('id'));
         self::assertSame([], $visible[1]->relation('tags'));
     }
@@ -308,9 +309,9 @@ final class RelationLoaderTest extends SqliteTestCase
             new Load('tags', criteria: ['name IN' => ['Zulu', 'Beta UK']], orderBy: ['name' => 'ASC']),
         ])->where(['id IN' => [1, 2, 3]])->all(['id' => 'ASC']);
 
-        self::assertSame([102, 101], $this->ids($items[0]->relation('tags')));
+        self::assertSame([102, 101], self::ids($items[0]->relation('tags')));
         self::assertSame('Zulu', $items[0]->relation('tags')[1]->value('name'));
-        self::assertSame([102], $this->ids($items[1]->relation('tags')));
+        self::assertSame([102], self::ids($items[1]->relation('tags')));
         self::assertSame([], $items[2]->relation('tags'));
     }
 
@@ -343,13 +344,13 @@ final class RelationLoaderTest extends SqliteTestCase
         ]);
 
         $item = $items->with(['notes', 'tags'])->find(1);
-        self::assertSame([21, 22], $this->ids($item->relation('notes')));
-        self::assertSame([103, 102, 101], $this->ids($item->relation('tags')));
+        self::assertSame([21, 22], self::ids($item->relation('notes')));
+        self::assertSame([103, 102, 101], self::ids($item->relation('tags')));
 
         $item = $items->with([new Load('notes', orderBy: ['body' => 'ASC']), new Load('tags', ['enabled' => true])])
             ->find(1);
-        self::assertSame([22, 21], $this->ids($item->relation('notes')));
-        self::assertSame([102, 101], $this->ids($item->relation('tags')));
+        self::assertSame([22, 21], self::ids($item->relation('notes')));
+        self::assertSame([102, 101], self::ids($item->relation('tags')));
     }
 
     public function testUnknownDefaultOrderFieldFailsBeforeOwnerSql(): void
@@ -372,7 +373,7 @@ final class RelationLoaderTest extends SqliteTestCase
     {
         $items = $this->items->with(['notes', 'tags'])->all(orderBy: ['id' => 'ASC'], limit: 1);
 
-        self::assertSame([1], $this->ids($items));
+        self::assertSame([1], self::ids($items));
         self::assertCount(2, $items[0]->relation('notes'));
         self::assertCount(3, $items[0]->relation('tags'));
         self::assertCount(4, $this->log->statements());
@@ -522,8 +523,8 @@ final class RelationLoaderTest extends SqliteTestCase
             ['id' => 'ASC'],
         );
         self::assertCount(902, $items);
-        self::assertSame([1000], $this->ids($items[0]->relation('notes')));
-        self::assertSame([1901], $this->ids($items[901]->relation('notes')));
+        self::assertSame([1000], self::ids($items[0]->relation('notes')));
+        self::assertSame([1901], self::ids($items[901]->relation('notes')));
         self::assertCount(3, $this->log->statements());
         self::assertCount(900, $this->log->queries[1]['params']);
         self::assertCount(4, $this->log->queries[2]['params']);
@@ -541,13 +542,11 @@ final class RelationLoaderTest extends SqliteTestCase
             'batch_children',
             ['id' => Types::STRING, 'owner_id' => Types::STRING],
             self::model(...),
-            generatedId: false,
         );
         $owners = new Repository(Database::fromDbal($this->connection, parameterLimit: 2), new Mapping(
             'batch_owners',
             ['id' => Types::STRING],
             self::model(...),
-            generatedId: false,
             relations: [
                 'children' => new HasMany(static fn(): Mapping => $children, 'owner_id', self::assign('children')),
             ],
@@ -558,7 +557,7 @@ final class RelationLoaderTest extends SqliteTestCase
 
         self::assertSame(
             [['a-child'], ['b-child'], ['c-child']],
-            array_map(fn(object $item): array => $this->ids($item->relation('children')), $items),
+            array_map(fn(object $item): array => self::ids($item->relation('children')), $items),
         );
         // Each batch clones the prepared read, so no batch carries the keys of another.
         self::assertCount(3, $this->log->statements());
@@ -578,10 +577,13 @@ final class RelationLoaderTest extends SqliteTestCase
         $this->log->reset();
 
         $item = $this->items->with([new Load('tags', orderBy: ['name' => 'ASC'])])->find(4);
-        self::assertSame(range(1904, 1000), $this->ids($item->relation('tags')));
+        self::assertSame(range(1904, 1000), self::ids($item->relation('tags')));
         self::assertCount(3, $this->log->statements());
         self::assertCount(2, $this->log->queries[2]['params']);
-        self::assertStringContainsString('EXISTS', $this->log->statements()[2]);
+        self::assertStringContainsString(
+            '"br_base"."id" IN (SELECT "br_pivot"."tag_id" FROM "item_tags" br_pivot',
+            $this->log->statements()[2],
+        );
     }
 
     public function testLocaleParametersLeaveSpaceForRelationKeysBeforeOwnerSql(): void
@@ -614,13 +616,11 @@ final class RelationLoaderTest extends SqliteTestCase
             'text_children',
             ['id' => Types::STRING, 'owner_id' => Types::STRING],
             self::model(...),
-            generatedId: false,
         );
         $owners = new Repository($this->db, new Mapping(
             'text_owners',
             ['id' => Types::STRING],
             self::model(...),
-            generatedId: false,
             relations: ['children' => new HasMany(
                 static fn(): Mapping => $children,
                 'owner_id',
@@ -629,10 +629,10 @@ final class RelationLoaderTest extends SqliteTestCase
         ));
 
         $models = $owners->with(['children'])->all(orderBy: ['id' => 'ASC']);
-        self::assertSame(['0', '01', '1'], $this->ids($models));
+        self::assertSame(['0', '01', '1'], self::ids($models));
         self::assertSame([], $models[0]->relation('children'));
-        self::assertSame(['a'], $this->ids($models[1]->relation('children')));
-        self::assertSame(['b'], $this->ids($models[2]->relation('children')));
+        self::assertSame(['a'], self::ids($models[1]->relation('children')));
+        self::assertSame(['b'], self::ids($models[2]->relation('children')));
     }
 
     public function testStringKeyRelationsFollowDatabaseCollationWithDifferentlyCasedForeignKeys(): void
@@ -657,19 +657,16 @@ final class RelationLoaderTest extends SqliteTestCase
             'case_parents',
             ['id' => Types::STRING],
             self::model(...),
-            generatedId: false,
         );
         $children = new Mapping(
             'case_children',
             ['id' => Types::STRING, 'owner_id' => Types::STRING],
             self::model(...),
-            generatedId: false,
         );
         $owners = new Repository($this->db, new Mapping(
             'case_owners',
             ['id' => Types::STRING, 'parent_id' => Types::STRING],
             self::model(...),
-            generatedId: false,
             relations: [
                 'parent' => new BelongsTo(static fn(): Mapping => $parents, 'parent_id', self::assign('parent')),
                 'one' => new HasOne(static fn(): Mapping => $children, 'owner_id', self::assign('one')),
@@ -689,9 +686,44 @@ final class RelationLoaderTest extends SqliteTestCase
         self::assertNotNull($item->relation('parent'));
         self::assertSame('parent-a', $item->relation('parent')->value('id'));
         self::assertSame('child-a', $item->relation('one')->value('id'));
-        self::assertSame(['child-a'], $this->ids($item->relation('many')));
-        self::assertSame(['child-a'], $this->ids($item->relation('linked')));
+        self::assertSame(['child-a'], self::ids($item->relation('many')));
+        self::assertSame(['child-a'], self::ids($item->relation('linked')));
         self::assertCount(6, $this->log->statements());
+    }
+
+    public function testManyToManyUsesTargetCollationWhenPivotIgnoresCase(): void
+    {
+        $this->db->execute('CREATE TABLE labels (code TEXT PRIMARY KEY COLLATE BINARY)');
+        $this->db->execute('CREATE TABLE item_labels (
+            item_id INTEGER, label TEXT COLLATE NOCASE, PRIMARY KEY (item_id, label)
+        )');
+        $this->db->execute("INSERT INTO labels VALUES ('A'), ('a'), ('B'), ('b')");
+        $this->db->execute("INSERT INTO item_labels VALUES (1, 'A'), (2, 'a'), (1, 'B'), (2, 'B')");
+        $hydrated = [];
+        $labels = new Mapping(
+            'labels',
+            ['code' => Types::STRING],
+            static function (array $row) use (&$hydrated): object {
+                $hydrated[] = $row['code'];
+
+                return (object) $row;
+            },
+            primaryKey: 'code',
+        );
+        $items = new Repository($this->db, new Mapping(
+            'items',
+            ['id' => Types::INTEGER],
+            self::model(...),
+            relations: [
+                'labels' => new BelongsToMany($labels, 'item_labels', 'item_id', 'label', self::assign('labels')),
+            ],
+        ));
+
+        $loaded = $items->with([new Load('labels', orderBy: ['code' => 'ASC'])])->findMany([1, 2]);
+
+        self::assertSame(['A', 'B', 'a'], $hydrated);
+        self::assertSame(['A', 'B'], array_column($loaded[1]->relation('labels'), 'code'));
+        self::assertSame(['B', 'a'], array_column($loaded[2]->relation('labels'), 'code'));
     }
 
     public function testInternalOwnerKeyDoesNotOverwriteMappedOrTranslatedFields(): void
@@ -717,7 +749,6 @@ final class RelationLoaderTest extends SqliteTestCase
                 self::assertSame(['id', 'owner_id', 'br_owner_id', 'br_owner_id_'], array_keys($row));
                 return self::model($row);
             },
-            generatedId: false,
             translations: new Translations(
                 'text_profile_translations',
                 'profile_id',
@@ -729,7 +760,6 @@ final class RelationLoaderTest extends SqliteTestCase
             'text_owners',
             ['id' => Types::STRING],
             self::model(...),
-            generatedId: false,
             relations: [
                 'profile' => new HasOne(static fn(): Mapping => $profiles, 'owner_id', self::assign('profile')),
             ],
@@ -790,48 +820,5 @@ final class RelationLoaderTest extends SqliteTestCase
             ),
             relations: $relations,
         );
-    }
-
-    private static function model(array $row): object
-    {
-        return new class ($row) {
-            private array $relations = [];
-
-            public function __construct(private readonly array $row)
-            {
-            }
-
-            public function value(string $column): mixed
-            {
-                return $this->row[$column];
-            }
-
-            public function relation(string $name): mixed
-            {
-                return $this->relations[$name];
-            }
-
-            public function loaded(string $name): bool
-            {
-                return array_key_exists($name, $this->relations);
-            }
-
-            public function with(string $name, mixed $related): self
-            {
-                $copy = clone $this;
-                $copy->relations[$name] = $related;
-                return $copy;
-            }
-        };
-    }
-
-    private static function assign(string $name): Closure
-    {
-        return static fn(object $owner, mixed $related): object => $owner->with($name, $related);
-    }
-
-    private function ids(array $models): array
-    {
-        return array_map(static fn(object $model): int|string => $model->value('id'), $models);
     }
 }

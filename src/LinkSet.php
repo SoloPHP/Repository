@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Solo\Repository;
 
+use Doctrine\DBAL\Result;
 use InvalidArgumentException;
 use Solo\Repository\Internal\Insert;
 use Solo\Repository\Internal\KeyType;
@@ -24,9 +25,6 @@ final readonly class LinkSet
     /** @var BelongsToMany<object, object> */
     private BelongsToMany $relation;
 
-    /** @var Mapping<object> */
-    private Mapping $target;
-
     private PrimaryKey $ownerKey;
     private PrimaryKey $targetKey;
     private Sql $sql;
@@ -35,18 +33,17 @@ final readonly class LinkSet
      * @internal Obtain link sets from Repository::links().
      * @param RowMapper<object> $ownerMapper
      */
-    public function __construct(private Database $db, private RowMapper $ownerMapper, string $relation)
+    public function __construct(RowMapper $ownerMapper, string $relation)
     {
-        $this->sql = $db->sql;
+        $this->sql = $ownerMapper->sql;
         $mapping = $ownerMapper->mapping;
         $definition = $mapping->relation($relation);
         if (!$definition instanceof BelongsToMany) {
             throw new InvalidArgumentException('LinkSet requires a BelongsToMany relation.');
         }
         $this->relation = $definition;
-        $this->target = $definition->resolve($mapping);
         $this->ownerKey = $ownerMapper->key('Matching a relation owner');
-        $this->targetKey = new PrimaryKey($this->target, $this->sql);
+        $this->targetKey = new PrimaryKey($definition->resolve($mapping), $this->sql);
     }
 
     /** @param list<int|string> $ids */
@@ -64,7 +61,7 @@ final readonly class LinkSet
             return;
         }
 
-        $this->db->transaction(fn () => $this->deleteLinks($id, $ids));
+        $this->sql->transaction(fn () => $this->deleteLinks($id, $ids));
     }
 
     /** @param list<int|string> $ids */
@@ -83,10 +80,10 @@ final readonly class LinkSet
             return;
         }
 
-        $this->db->transaction(function () use ($id, $ids, $removeMissing): void {
+        $this->sql->transaction(function () use ($id, $ids, $removeMissing): void {
             if ($ids === []) {
                 $condition = $this->ownerCondition();
-                $this->db->execute(
+                $this->sql->statement(
                     'DELETE FROM ' . $this->sql->quote($this->relation->pivotTable) . ' WHERE ' . $condition,
                     [$id],
                     [$this->ownerKey->type],
@@ -123,19 +120,20 @@ final readonly class LinkSet
             && $this->targetKey->family !== KeyType::String
             && count($among) <= $this->sql->keyBatchSize(1)
         ) {
-            $condition .= ' AND ' . $physical . ' IN (' . implode(', ', array_fill(0, count($among), '?')) . ')';
+            $condition .= ' AND ' . $physical . self::in(count($among));
             array_push($parameters, ...array_values($among));
             array_push($types, ...array_fill(0, count($among), $this->targetKey->type));
         }
         $canonical = $this->sql->qualified('br_link_target', $this->targetKey->column);
-        $values = $this->db->fetchColumn(
+        $values = $this->sql->query(
             'SELECT COALESCE(' . $canonical . ', ' . $physical . ')'
                 . ' FROM ' . $this->sql->quote($this->relation->pivotTable) . ' ' . $this->sql->quote('br_link_pivot')
-                . ' LEFT JOIN ' . $this->sql->quote($this->target->table) . ' ' . $this->sql->quote('br_link_target')
+                . ' LEFT JOIN ' . $this->sql->quote($this->targetKey->table) . ' ' . $this->sql->quote('br_link_target')
                 . ' ON ' . $canonical . ' = ' . $physical
                 . ' WHERE ' . $condition,
             $parameters,
             $types,
+            static fn (Result $result) => $result->fetchFirstColumn(),
         );
 
         return $this->targetKey->normalizeMany($values);
@@ -146,15 +144,16 @@ final readonly class LinkSet
         if ($this->ownerKey->family !== KeyType::String) {
             return $id;
         }
-        $canonical = $this->db->fetchValue(
+        $canonical = $this->sql->query(
             'SELECT ' . $this->sql->quote($this->ownerKey->column)
-                . ' FROM ' . $this->sql->quote($this->ownerMapper->mapping->table)
+                . ' FROM ' . $this->sql->quote($this->ownerKey->table)
                 . ' WHERE ' . $this->sql->quote($this->ownerKey->column) . ' = ?',
             [$id],
             [$this->ownerKey->type],
+            static fn (Result $result) => $result->fetchOne(),
         );
 
-        return $canonical === null ? $id : $this->ownerKey->fromDatabase($canonical);
+        return $canonical === false ? $id : $this->ownerKey->fromDatabase($canonical);
     }
 
     /**
@@ -172,18 +171,19 @@ final readonly class LinkSet
         foreach (array_chunk($ids, $size) as $chunk) {
             // The empty first branch gives PostgreSQL UUID parameters their column type.
             $input = 'SELECT ' . $this->sql->quote($this->targetKey->column) . ' AS link_id FROM '
-                . $this->sql->quote($this->target->table) . ' WHERE 1 = 0'
+                . $this->sql->quote($this->targetKey->table) . ' WHERE 1 = 0'
                 . str_repeat(' UNION ALL SELECT ?', count($chunk));
             $target = $this->sql->qualified('br_link_target', $this->targetKey->column);
             $candidate = $this->sql->qualified('br_link_input', 'link_id');
-            $values = $this->db->fetchColumn(
+            $values = $this->sql->query(
                 'SELECT COALESCE(' . $target . ', ' . $candidate . ')'
                     . ' FROM (' . $input . ') ' . $this->sql->quote('br_link_input')
-                    . ' LEFT JOIN ' . $this->sql->quote($this->target->table)
+                    . ' LEFT JOIN ' . $this->sql->quote($this->targetKey->table)
                     . ' ' . $this->sql->quote('br_link_target')
                     . ' ON ' . $target . ' = ' . $candidate,
                 $chunk,
                 array_fill(0, count($chunk), $this->targetKey->type),
+                static fn (Result $result) => $result->fetchFirstColumn(),
             );
             $canonical += $this->targetKey->normalizeMany($values);
         }
@@ -191,20 +191,41 @@ final readonly class LinkSet
         return $canonical;
     }
 
-    /** Matches the pivot rows of the owner whose ID the statement binds. */
-    private function ownerCondition(?string $alias = null): string
+    /**
+     * Matches the pivot rows of the owner whose ID the statement binds.
+     *
+     * @param string|null $pivot The alias of the pivot table; a DELETE has none.
+     */
+    private function ownerCondition(?string $pivot = null): string
     {
-        $foreign = $this->sql->qualified($alias ?? $this->relation->pivotTable, $this->relation->foreignPivotKey);
-        if ($this->ownerKey->family !== KeyType::String) {
-            return $foreign . ' = ?';
+        return $this->keyCondition($this->ownerKey, $this->relation->foreignPivotKey, ' = ?', $pivot);
+    }
+
+    /**
+     * Compares one side of the pivot rows with bound IDs. A string key is compared in its own
+     * table, whose collation decides which spellings are equal.
+     */
+    private function keyCondition(
+        PrimaryKey $key,
+        string $pivotColumn,
+        string $comparison,
+        ?string $pivot = null,
+    ): string {
+        $foreign = $this->sql->qualified($pivot ?? $this->relation->pivotTable, $pivotColumn);
+        if ($key->family !== KeyType::String) {
+            return $foreign . $comparison;
         }
 
-        $ownerAlias = $this->relation->pivotTable === 'br_link_owner' ? 'br_link_owner_1' : 'br_link_owner';
-        $primary = $this->sql->qualified($ownerAlias, $this->ownerKey->column);
+        $alias = $this->relation->pivotTable === 'br_link_key' ? 'br_link_key_1' : 'br_link_key';
+        $primary = $this->sql->qualified($alias, $key->column);
 
-        return 'EXISTS (SELECT 1 FROM ' . $this->sql->quote($this->ownerMapper->mapping->table)
-            . ' ' . $this->sql->quote($ownerAlias)
-            . ' WHERE ' . $primary . ' = ' . $foreign . ' AND ' . $primary . ' = ?)';
+        return 'EXISTS (SELECT 1 FROM ' . $this->sql->quote($key->table) . ' ' . $this->sql->quote($alias)
+            . ' WHERE ' . $primary . ' = ' . $foreign . ' AND ' . $primary . $comparison . ')';
+    }
+
+    private static function in(int $count): string
+    {
+        return ' IN (' . implode(', ', array_fill(0, $count, '?')) . ')';
     }
 
     /**
@@ -227,33 +248,19 @@ final readonly class LinkSet
         foreach ($ids as $targetId) {
             $rows[] = [$owner => $id, $target => $targetId];
         }
-        $insert = new Insert($this->db, $this->relation->pivotTable, $columns);
-        if ($this->sql->dialect() === null) {
-            $insert->execute($rows);
-        } else {
-            $insert->upsert($rows, [$owner, $target], []);
-        }
+        $insert = new Insert($this->sql, $this->relation->pivotTable, $columns);
+        $insert->insertMissing($rows, [$owner, $target]);
     }
 
     /** @param array<string, int|string> $ids */
     private function deleteLinks(int|string $id, array $ids): void
     {
         $condition = $this->ownerCondition();
-        $stringKey = $this->targetKey->family === KeyType::String;
         foreach (array_chunk($ids, $this->sql->keyBatchSize(1)) as $chunk) {
-            $foreign = $this->sql->qualified($this->relation->pivotTable, $this->relation->relatedPivotKey);
-            $placeholders = implode(', ', array_fill(0, count($chunk), '?'));
-            $targetCondition = $foreign . ' IN (' . $placeholders . ')';
-            if ($stringKey) {
-                $alias = $this->relation->pivotTable === 'br_link_target' ? 'br_link_target_1' : 'br_link_target';
-                $primary = $this->sql->qualified($alias, $this->targetKey->column);
-                $target = 'SELECT 1 FROM ' . $this->sql->quote($this->target->table) . ' ' . $this->sql->quote($alias)
-                    . ' WHERE ' . $primary . ' = ' . $foreign;
-                $targetCondition = 'EXISTS (' . $target . ' AND ' . $primary . ' IN (' . $placeholders . '))';
-            }
-            $this->db->execute(
+            $targets = $this->keyCondition($this->targetKey, $this->relation->relatedPivotKey, self::in(count($chunk)));
+            $this->sql->statement(
                 'DELETE FROM ' . $this->sql->quote($this->relation->pivotTable)
-                    . ' WHERE ' . $condition . ' AND ' . $targetCondition,
+                    . ' WHERE ' . $condition . ' AND ' . $targets,
                 [$id, ...$chunk],
                 [$this->ownerKey->type, ...array_fill(0, count($chunk), $this->targetKey->type)],
             );

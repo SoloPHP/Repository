@@ -78,7 +78,6 @@ final class CounterScenario
     public static function run(Connection $connection, Mapping $mapping): array
     {
         $counters = new Repository(Database::fromDbal($connection), $mapping);
-        $read = $counters;
         $values = static fn (?Counter $counter): ?array => $counter === null ? null : [
             $counter->id,
             $counter->small,
@@ -100,29 +99,29 @@ final class CounterScenario
             ['id' => '2', 'small' => -32768, 'medium' => '-2147483648', 'label' => 'min', 'body' => null, 'status' => 'closed'],
             ['id' => 3, 'small' => '0', 'medium' => 123, 'label' => 'mid', 'body' => '', 'status' => 'open'],
         ]);
-        $seen['find'] = $values($read->find(1));
-        $seen['allString'] = $values($read->find('2'));
-        $seen['compare'] = $ids($read->where(['small >=' => '0', 'medium <' => 2147483647])->all(['id' => 'ASC']));
-        $seen['in'] = $ids($read->where(['medium IN' => [2147483647, '-2147483648']])->all(['id' => 'ASC']));
-        $seen['null'] = $ids($read->where(['body' => null])->all());
-        $seen['empty'] = $ids($read->where(['body' => ''])->all(['id' => 'ASC']));
-        $seen['like'] = $ids($read->where(['body LIKE' => Like::contains('éé')])->all());
-        $seen['rows'] = $read->rows(['id', 'small', 'medium', 'body'], ['small' => 'DESC']);
+        $seen['find'] = $values($counters->find(1));
+        $seen['allString'] = $values($counters->find('2'));
+        $seen['compare'] = $ids($counters->where(['small >=' => '0', 'medium <' => 2147483647])->all(['id' => 'ASC']));
+        $seen['in'] = $ids($counters->where(['medium IN' => [2147483647, '-2147483648']])->all(['id' => 'ASC']));
+        $seen['null'] = $ids($counters->where(['body' => null])->all());
+        $seen['empty'] = $ids($counters->where(['body' => ''])->all(['id' => 'ASC']));
+        $seen['like'] = $ids($counters->where(['body LIKE' => Like::contains('éé')])->all());
+        $seen['rows'] = $counters->rows(['id', 'small', 'medium', 'body'], ['small' => 'DESC']);
         $seen['aggregates'] = [
-            $read->where(['status' => 'open'])->count(),
-            $read->sum('small'),
-            $read->sum('medium'),
-            $read->min('medium'),
-            $read->max('small'),
+            $counters->where(['status' => 'open'])->count(),
+            $counters->sum('small'),
+            $counters->sum('medium'),
+            $counters->min('medium'),
+            $counters->max('small'),
         ];
         $seen['update'] = $counters->update(3, ['small' => '-5', 'body' => 'changed']);
         $seen['updateBy'] = $counters->updateBy(['medium <' => '0'], ['label' => 'negative']);
         $counters->upsert(['id' => 3], ['label' => 'upserted'], ['small' => 1, 'medium' => '1', 'status' => 'open']);
         $counters->upsert(['id' => 4], ['label' => 'inserted'], ['small' => '-1', 'medium' => -1, 'status' => 'closed']);
-        $seen['afterWrites'] = array_map($values, $read->all(['id' => 'ASC']));
+        $seen['afterWrites'] = array_map($values, $counters->all(['id' => 'ASC']));
         $connection->transactional(static fn () => $counters->lockForUpdate([1, '3']));
         $seen['delete'] = $counters->delete('2');
-        $seen['count'] = $read->count();
+        $seen['count'] = $counters->count();
 
         return $seen;
     }

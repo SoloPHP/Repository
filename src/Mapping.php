@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace Solo\Repository;
 
 use Closure;
-use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use Solo\Repository\Internal\Identifier;
 use Solo\Repository\Internal\KeyType;
 use Solo\Repository\Internal\ModelColumns;
+use Solo\Repository\Internal\SoftDelete;
 use Solo\Repository\Internal\UnknownName;
 use Solo\Repository\Relations\BelongsTo;
 use Solo\Repository\Relations\Relation;
@@ -80,15 +80,7 @@ final readonly class Mapping
 
         if ($softDeleteColumn !== null) {
             Identifier::assert($softDeleteColumn);
-            $softDeleteType = $this->columnType($softDeleteColumn);
-            $dateTimeTypes = [
-                Types::DATETIME_MUTABLE,
-                Types::DATETIME_IMMUTABLE,
-                Types::DATETIMETZ_MUTABLE,
-                Types::DATETIMETZ_IMMUTABLE,
-            ];
-
-            if (!in_array($softDeleteType, $dateTimeTypes, true)) {
+            if (!SoftDelete::supportsType($this->columnType($softDeleteColumn))) {
                 throw new InvalidArgumentException('The soft-delete column must use a datetime or datetimetz type.');
             }
         }

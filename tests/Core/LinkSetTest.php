@@ -83,13 +83,13 @@ final class LinkSetTest extends SqliteTestCase
         $this->log->reset();
 
         $links->attach(1, [50, 51]);
-        self::assertSame([[1, 50, 51], [1, 51]], $this->boundValues());
+        self::assertSame([[1, 50, 51], [1, 51]], $this->log->boundValues());
         self::assertSame(range(1, 51), $this->ids(1));
 
         // A sync compares the whole set.
         $this->log->reset();
         $links->sync(1, range(1, 51));
-        self::assertSame([[1]], $this->boundValues());
+        self::assertSame([[1]], $this->log->boundValues());
     }
 
     public function testAttachOfMoreLinksThanOneStatementHoldsReadsThemAll(): void
@@ -100,7 +100,7 @@ final class LinkSetTest extends SqliteTestCase
         foreach ([[[2, 3], [[1, 2, 3], [1, 3]]], [[1, 2, 3, 4], [[1], [1, 4]]]] as [$ids, $bound]) {
             $this->log->reset();
             $links->attach(1, $ids);
-            self::assertSame($bound, $this->boundValues());
+            self::assertSame($bound, $this->log->boundValues());
         }
         self::assertSame([1, 2, 3, 4, 9], $this->ids(1));
     }
@@ -213,7 +213,6 @@ final class LinkSetTest extends SqliteTestCase
             'string_owners',
             ['id' => Types::STRING],
             static fn (array $row): object => (object) $row,
-            generatedId: false,
             relations: ['tags' => $this->relation('string_links', 'owner_id', 'tag_id')],
         );
 
@@ -434,14 +433,12 @@ final class LinkSetTest extends SqliteTestCase
             'case_targets',
             ['id' => Types::STRING, 'deleted_at' => Types::DATETIME_IMMUTABLE],
             static fn (array $row): object => (object) $row,
-            generatedId: false,
             softDeleteColumn: 'deleted_at',
         );
         $mapping = new Mapping(
             'case_owners',
             ['id' => Types::STRING],
             static fn (array $row): object => (object) $row,
-            generatedId: false,
             relations: ['targets' => new BelongsToMany(
                 static fn (): Mapping => $target,
                 'case_links',
@@ -467,12 +464,6 @@ final class LinkSetTest extends SqliteTestCase
                 . ' WHERE o.id = ? ORDER BY l.target_id',
             [$owner],
         );
-    }
-
-    /** @return list<list<mixed>> The values each logged statement bound. */
-    private function boundValues(): array
-    {
-        return array_map(static fn (array $query): array => array_values($query['params']), $this->log->queries);
     }
 
     private function ids(int $owner): array

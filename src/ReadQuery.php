@@ -10,7 +10,6 @@ use InvalidArgumentException;
 use LogicException;
 use Solo\Repository\Internal\LoadPlan;
 use Solo\Repository\Internal\Locale;
-use Solo\Repository\Internal\PrimaryKey;
 use Solo\Repository\Internal\ReadExecutor;
 use UnexpectedValueException;
 
@@ -112,7 +111,7 @@ readonly class ReadQuery
     /** @return T|null */
     private function findEntity(string $operation, int|string $id): ?object
     {
-        return $this->where($this->requireEntityKey($operation)->criteria($id))->first();
+        return $this->where($this->executor->entityKey($operation)->criteria($id))->first();
     }
 
     /**
@@ -129,9 +128,7 @@ readonly class ReadQuery
      */
     final public function findMany(array $ids): array
     {
-        $key = $this->requireEntityKey('findMany()');
-
-        return $this->executor->findMany($key, $ids);
+        return $this->executor->findMany($ids);
     }
 
     /**
@@ -153,8 +150,6 @@ readonly class ReadQuery
         ?int $limit = null,
         int $offset = 0,
     ): array {
-        $this->executor->mapping->requireHydrator('Reading entities');
-
         return $this->executor->entities($orderBy, $limit, $offset);
     }
 
@@ -242,9 +237,7 @@ readonly class ReadQuery
         ?int $limit = null,
         int $offset = 0,
     ): array {
-        if ($this->executor->loads->nodes !== []) {
-            throw new InvalidArgumentException('Rows cannot load relations; use with([]) for a partial projection.');
-        }
+        $this->assertNoLoads();
 
         return $this->executor->rows($columns, $orderBy, $limit, $offset);
     }
@@ -262,7 +255,9 @@ readonly class ReadQuery
         ?int $limit = null,
         int $offset = 0,
     ): array {
-        return array_column($this->rows([$field], $orderBy, $limit, $offset), $field);
+        $this->assertNoLoads();
+
+        return $this->executor->column($field, $orderBy, $limit, $offset);
     }
 
     /**
@@ -397,21 +392,18 @@ readonly class ReadQuery
         ));
     }
 
-    /** Check read prerequisites before handling a malformed ID or an empty list. */
-    private function requireEntityKey(string $operation): PrimaryKey
-    {
-        $key = $this->executor->mapper->key($operation);
-        $this->executor->mapping->requireHydrator('Reading entities');
-        $this->executor->assertLockTransaction();
-
-        return $key;
-    }
-
     /** PHP silently accepts surplus positional arguments, which could discard a filter. */
     private static function checkArguments(int $given, int $expected): void
     {
         if ($given > $expected) {
             throw new InvalidArgumentException('Too many arguments for this read. Pass filters to where().');
+        }
+    }
+
+    private function assertNoLoads(): void
+    {
+        if ($this->executor->loads->nodes !== []) {
+            throw new InvalidArgumentException('Rows cannot load relations; use with([]) for a partial projection.');
         }
     }
 
@@ -433,7 +425,7 @@ readonly class ReadQuery
 
     private function convert(string $field, mixed $value): mixed
     {
-        return $this->executor->mapper->convert([$field => $value])[$field];
+        return $this->executor->mapper->convertValue($field, $value);
     }
 
     /** @return int|float|numeric-string */

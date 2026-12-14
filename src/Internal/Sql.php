@@ -32,6 +32,8 @@ final class Sql
     /** MySQL plans larger IN lists as full scans with its default range-optimizer memory. */
     private const int KEY_BATCH_LIMIT = 5000;
 
+    private const string KEY_PARAMETER = 'br_keys';
+
     /** @var positive-int|null */
     private ?int $parameterLimit;
 
@@ -60,6 +62,52 @@ final class Sql
     public function execute(QueryBuilder $query): int
     {
         return (int) Session::run($this->connection, $query->executeStatement(...));
+    }
+
+    /**
+     * Runs a parameterized write with resolved DBAL type names.
+     *
+     * @param list<mixed>|array<string, mixed> $params
+     * @param array<int<0, max>, string>|array<string, string> $types
+     */
+    public function statement(string $sql, array $params, array $types): int
+    {
+        $this->assertParameters(count($params));
+
+        return (int) Session::run(
+            $this->connection,
+            fn () => $this->connection->executeStatement($sql, $params, $types),
+        );
+    }
+
+    /**
+     * Runs a parameterized read with resolved DBAL type names.
+     *
+     * @template T
+     * @param list<mixed>|array<string, mixed> $params
+     * @param array<int<0, max>, string>|array<string, string> $types
+     * @param Closure(Result): T $read
+     * @return T
+     */
+    public function query(string $sql, array $params, array $types, Closure $read): mixed
+    {
+        $this->assertParameters(count($params));
+
+        return Session::read(
+            $this->connection,
+            fn () => $this->connection->executeQuery($sql, $params, $types),
+            $read,
+        );
+    }
+
+    /**
+     * @template T
+     * @param Closure(): T $operation
+     * @return T
+     */
+    public function transaction(Closure $operation): mixed
+    {
+        return Session::transaction($this->connection, $operation);
     }
 
     public function lastInsertId(): int|string
@@ -176,6 +224,12 @@ final class Sql
         return '(' . implode(', ', $parameters) . ')';
     }
 
+    /** "column IN (...)" over the key list that bindKeys() sets for each batch. */
+    public function keysIn(string $column): string
+    {
+        return $column . ' IN (:' . self::KEY_PARAMETER . ')';
+    }
+
     /**
      * All key types accepted by KeyType support DBAL array parameters. The batch size
      * already accounts for other bindings on this statement.
@@ -187,7 +241,7 @@ final class Sql
         $list = $this->listParameter($type, $keys)
             ?? throw new LogicException('Key columns must support list parameters.');
 
-        $query->setParameter('br_keys', ...$list);
+        $query->setParameter(self::KEY_PARAMETER, ...$list);
     }
 
     /**
@@ -269,6 +323,11 @@ final class Sql
 
     public function assertParameters(int $count): void
     {
+        // The SQLite limit depends on the library version: a statement that binds nothing need not connect for it.
+        if ($count === 0) {
+            return;
+        }
+
         $limit = $this->parameterLimit();
         if ($count > $limit) {
             throw new InvalidArgumentException('The query exceeds the parameter limit of ' . $limit . '.');
@@ -300,18 +359,6 @@ final class Sql
     public function keyBatchSize(int $reserved = 0): int
     {
         return min(self::KEY_BATCH_LIMIT, $this->batchSize(1, $reserved));
-    }
-
-    /**
-     * Binds typed keys into "field IN (...)" on the query.
-     *
-     * @param non-empty-list<int|string> $keys
-     */
-    public function inList(QueryBuilder $query, string $field, string $type, array $keys): string
-    {
-        $this->assertParameters(self::boundCount($query) + count($keys));
-
-        return $field . ' IN ' . $this->bindList($type, $keys, $query->createNamedParameter(...));
     }
 
     /**

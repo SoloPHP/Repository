@@ -128,7 +128,6 @@ final class FieldResolver
         if ($locale->fallback !== null) {
             $locales[$this->alias . '_fallback'] = $locale->fallback;
         }
-        $this->sql->assertParameters(Sql::boundCount($this->parameters) + count($locales));
 
         $parameterIndex = 0;
         foreach ($locales as $alias => $language) {

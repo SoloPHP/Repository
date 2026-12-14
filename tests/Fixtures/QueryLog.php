@@ -62,4 +62,10 @@ final class QueryLog extends AbstractLogger
     {
         return array_column($this->queries, 'sql');
     }
+
+    /** @return list<list<mixed>> The values each statement bound, in the order of its placeholders. */
+    public function boundValues(): array
+    {
+        return array_map(array_values(...), array_column($this->queries, 'params'));
+    }
 }

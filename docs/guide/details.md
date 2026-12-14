@@ -91,7 +91,7 @@ ReadQuery<T>
    └── find / findMany / page / rows / count / … → ReadExecutor → Sql → DBAL
 
 Repository<T> extends ReadQuery<T>
-   ├── insert / insertMany / upsert → Insert → Database
+   ├── insert / insertMany / upsert → Insert → Sql → DBAL
    ├── update / delete / purge → Sql → DBAL
    ├── insertAndFetch / updateAndFetch → transaction with model hydration
    ├── translations() → TranslationStore
@@ -104,7 +104,7 @@ Public types include `Database`, `TransactionManager`, `Type`, `MappedRepository
 
 Each modifier on `ReadQuery` returns an independent read. The reads share the same `RowMapper`. A terminal call asks `ReadExecutor` to build a fresh statement with the accumulated conditions. Each iterator owns its statement and rebinds only the last primary key as it advances.
 
-`FieldResolver` resolves fields and joins translations and ordering paths. `Condition` validates individual comparisons. `PredicateCompiler` validates the whole filter before folding constants and generating SQL. Each `Database` shares one `Sql` instance across repositories for bound lists, parameter limits, quoting and row locks. `Session` handles execution, transactions and exception translation.
+`FieldResolver` resolves fields and joins translations and ordering paths. `Condition` validates individual comparisons. `PredicateCompiler` validates the whole filter before folding constants and generating SQL. Each `Database` shares one `Sql` instance across repositories for bound lists, parameter limits, quoting, row locks and running statements. `Session` handles execution, transactions and exception translation.
 
 `RelationQuery` prepares the statements for one relation and matches rows to owners.
 It reuses its statements across batches, changing only the key list. `RelationLoader`
@@ -113,7 +113,7 @@ callback. `RowMapper` converts database values and hydrates models. `PrimaryKey`
 
 ### How a write runs
 
-`Repository`, `TranslationStore` and `LinkSet` validate their own inputs. They share `Insert` for SQL generation, generated IDs, conflict handling and atomic batches. `Database` runs parameterized SQL and transactions. `Internal\Session` translates DBAL errors and handles nested transaction recovery.
+`Repository`, `TranslationStore` and `LinkSet` validate their own inputs. They share `Insert` for SQL generation, generated IDs, conflict handling and atomic batches. `Sql` runs their parameterized statements and transactions, and those of the public `Database`. `Internal\Session` translates DBAL errors and handles nested transaction recovery.
 
 The package has no SQL AST of its own, no dialect engine and no public `select/from/join/groupBy/having` methods. The application can pass parameterized SQL to `Database`. To keep the mapping's criteria in such SQL, `ReadQuery::dbalQuery($alias, $criteria)` returns a DBAL `QueryBuilder` with the table under the alias in FROM, the criteria and visibility in WHERE, and the translation JOINs the criteria need in the query's locale. It has no SELECT: the application adds it, along with joins, grouping and sorting. Add your own conditions with `andWhere()`, not `where()`: `where()` in DBAL replaces the whole WHERE clause, and the criteria and soft delete would silently disappear. The alias is a lowercase SQL identifier, so that unquoted references such as `s.product_id` match it on every platform; translation JOINs are named `<alias>_translation` and `<alias>_fallback`. Criteria values are bound as named parameters, so bind your own values with `createNamedParameter()` too. An `IN` list is one `ArrayParameterType` parameter that DBAL expands at execution, so run the builder's SQL through the builder itself or together with `getParameterTypes()`. Everything the application adds is plain DBAL: joined tables get no visibility or locale, and result rows are not converted by the mapping's types. A non-empty `with()` is an error.
 
@@ -328,7 +328,7 @@ The loader runs one query for to-one and has-many relations and two for many-to-
 
 Integer keys are compared by value: a `BelongsTo` target is selected by the unique foreign keys, hydrated once and passed to all owners as one object; `HasOne/HasMany` are selected by `fk IN (...)` without joining the owners. String keys are matched in SQL by a JOIN with the owner table, so equality follows the database collation; each distinct target is still hydrated once.
 
-The batch unit of many-to-many is the owners. The target SELECT is limited by an EXISTS over the pivot and the batch of owner IDs, not by a list of all target IDs. All targets of one owner are sorted in one SQL query; the loader walks that result in database order and distributes it through the pivot. Concatenating independently sorted target chunks, or sorting in PHP instead of by the database collation, is not used.
+A `BelongsToMany` load batches owners. The target query uses `IN (SELECT …)` to read the linked target IDs from the pivot, binding only the owner IDs for that batch. The database orders all matching targets in one query, even when their number exceeds the parameter limit. The loader hydrates each target once per batch and assigns it to every linked owner in query order.
 
 Owners are selected and limited before collections are loaded. Results are matched by typed row keys. A non-empty `Load.orderBy` sets the order of each collection's items; without it the order is not guaranteed. `HasOne` requires the foreign key to be unique in the target table; several matches are a data error. A limit per parent, lazy loading, cross-connection relations and automatic cascades are not supported.
 

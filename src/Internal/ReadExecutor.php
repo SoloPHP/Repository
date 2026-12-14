@@ -135,11 +135,40 @@ final readonly class ReadExecutor
     }
 
     /**
+     * The converted values of one field, without a row array around each.
+     *
+     * @param array<string, string> $orderBy
+     * @return list<mixed>
+     */
+    public function column(string $field, array $orderBy, ?int $limit, int $offset): array
+    {
+        $query = $this->select([$field], $orderBy, $limit, $offset);
+        if ($limit === 0) {
+            $this->assertLockTransaction();
+
+            return [];
+        }
+
+        $values = $this->sql->fetch(
+            $query,
+            static fn (Result $result) => $result->fetchFirstColumn(),
+            $this->locked,
+            self::ALIAS,
+        );
+        foreach ($values as $index => $value) {
+            $values[$index] = $this->mapper->convertValue($field, $value);
+        }
+
+        return $values;
+    }
+
+    /**
      * @param array<string, string> $orderBy
      * @return list<T>
      */
     public function entities(array $orderBy, ?int $limit, int $offset): array
     {
+        $this->mapping->requireHydrator('Reading entities');
         $query = $this->selectAll($orderBy, $limit, $offset);
         if ($this->loads->nodes !== []) {
             $loader = new RelationLoader($this);
@@ -161,8 +190,9 @@ final readonly class ReadExecutor
      * @param list<int|string> $ids
      * @return array<T>
      */
-    public function findMany(PrimaryKey $primary, array $ids): array
+    public function findMany(array $ids): array
     {
+        $primary = $this->entityKey('findMany()');
         $key = $primary->column;
         $ids = $primary->ordered($ids);
         $loader = new RelationLoader($this);
@@ -177,16 +207,24 @@ final readonly class ReadExecutor
 
         $base = $this->selectAll([$key => 'ASC']);
         $size = $this->sql->keyBatchSize(Sql::boundCount($base));
-        $base->andWhere($this->sql->qualified(self::ALIAS, $key) . ' IN (:br_keys)');
-        $type = $primary->type;
+        $base->andWhere($this->sql->keysIn($this->sql->qualified(self::ALIAS, $key)));
+        $loads = $this->loads->nodes !== [];
+        $entities = [];
         $records = [];
         foreach (array_chunk($ids, $size) as $chunk) {
-            $this->sql->bindKeys($base, $type, $chunk);
+            $this->sql->bindKeys($base, $primary->type, $chunk);
             foreach ($this->convertedRows($base) as $row) {
                 // Database collation can match the same row in different batches.
                 $id = $primary->fromDatabase($row[$key]);
-                $records[$id] ??= new Record($row, $this->mapper->hydrate($row));
+                if ($loads) {
+                    $records[$id] ??= new Record($row, $this->mapper->hydrate($row));
+                } else {
+                    $entities[$id] ??= $this->mapper->hydrate($row);
+                }
             }
+        }
+        if (!$loads) {
+            return $entities;
         }
         $loader->load(array_values($records));
 
@@ -260,8 +298,18 @@ final readonly class ReadExecutor
         }
     }
 
+    /** Check read prerequisites before handling a malformed ID or an empty list. */
+    public function entityKey(string $operation): PrimaryKey
+    {
+        $key = $this->mapper->key($operation);
+        $this->mapping->requireHydrator('Reading entities');
+        $this->assertLockTransaction();
+
+        return $key;
+    }
+
     /** Reads that end before their SQL still require a transaction when locked. */
-    public function assertLockTransaction(): void
+    private function assertLockTransaction(): void
     {
         if ($this->locked) {
             $this->sql->assertTransaction();
@@ -282,7 +330,10 @@ final readonly class ReadExecutor
         $predicate = (new PredicateCompiler($this->sql, $this->mapping, $query, $fields))->compile($criteria);
         $query->where(is_bool($predicate) ? ($predicate ? '1 = 1' : '1 = 0') : $predicate);
 
-        $visibility = SoftDelete::condition($this->mapping, $this->visibility, $fields->expression(...));
-        return $visibility === null ? $query : $query->andWhere($visibility);
+        SoftDelete::restrict($query, $this->mapping, $this->visibility, $fields->expression(...));
+        // Every part of the statement has bound its values by now, translation joins included.
+        $this->sql->assertParameters(Sql::boundCount($query));
+
+        return $query;
     }
 }

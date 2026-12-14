@@ -517,7 +517,6 @@ final class RelatedFilterTest extends SqliteTestCase
             columns: ['key' => Types::STRING],
             hydrate: self::forbiddenHydration(...),
             primaryKey: 'key',
-            generatedId: false,
             relations: [
                 'groups' => new BelongsToMany(
                     static fn (): Mapping => $tags,
@@ -560,7 +559,6 @@ final class RelatedFilterTest extends SqliteTestCase
             columns: ['key' => Types::STRING, 'owner_key' => Types::STRING],
             hydrate: self::forbiddenHydration(...),
             primaryKey: 'key',
-            generatedId: false,
             translations: new Translations('case_label_translations', 'label_key', ['name'], 'uk'),
         );
         $target = static fn (): Mapping => $labels;
@@ -569,7 +567,6 @@ final class RelatedFilterTest extends SqliteTestCase
             columns: ['key' => Types::STRING, 'target_key' => Types::STRING],
             hydrate: self::forbiddenHydration(...),
             primaryKey: 'key',
-            generatedId: false,
             translations: new Translations('case_owner_translations', 'owner_key', ['name'], 'en'),
             relations: [
                 'featured' => new BelongsTo($target, 'target_key', self::forbiddenAssign(...)),

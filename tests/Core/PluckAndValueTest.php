@@ -69,12 +69,10 @@ final class PluckAndValueTest extends SqliteTestCase
     #[DataProvider('fieldsByType')]
     public function testPluckReturnsTheValuesOfAFieldConvertedByItsType(string $field, array $expected): void
     {
-        $read = $this->products;
-
-        self::assertSame($expected, $read->pluck($field, ['id' => 'ASC']));
+        self::assertSame($expected, $this->products->pluck($field, ['id' => 'ASC']));
         self::assertCount(1, $this->log->queries);
         foreach ([1, 2, 3, 5] as $index => $id) {
-            self::assertSame($expected[$index], $read->where(['id' => $id])->value($field), 'Product ' . $id);
+            self::assertSame($expected[$index], $this->products->where(['id' => $id])->value($field), 'Product ' . $id);
         }
     }
 
@@ -91,9 +89,7 @@ final class PluckAndValueTest extends SqliteTestCase
 
     public function testADateTimeFieldIsPluckedAsImmutableDateTimes(): void
     {
-        $read = $this->products;
-
-        $released = $read->pluck('released_at', ['id' => 'ASC']);
+        $released = $this->products->pluck('released_at', ['id' => 'ASC']);
 
         self::assertCount(4, $released);
         self::assertInstanceOf(DateTimeImmutable::class, $released[0]);
@@ -103,30 +99,26 @@ final class PluckAndValueTest extends SqliteTestCase
         self::assertSame('2025-12-31 23:59:59', $released[2]->format('Y-m-d H:i:s'));
         self::assertNull($released[3]);
 
-        $first = $read->where(['released_at !=' => null])->value('released_at', ['released_at' => 'ASC']);
+        $first = $this->products->where(['released_at !=' => null])->value('released_at', ['released_at' => 'ASC']);
         self::assertInstanceOf(DateTimeImmutable::class, $first);
         self::assertEquals(new DateTimeImmutable('2025-12-31 23:59:59'), $first);
     }
 
     public function testPluckKeepsANullForEveryRowWithoutAValue(): void
     {
-        $read = $this->products;
-
         // Every matching row has an entry, also when the field is NULL in all of them.
-        self::assertSame([null, null], $read->where(['released_at' => null])->pluck('released_at'));
-        self::assertSame([null], $read->where(['price' => null])->pluck('price'));
+        self::assertSame([null, null], $this->products->where(['released_at' => null])->pluck('released_at'));
+        self::assertSame([null], $this->products->where(['price' => null])->pluck('price'));
         // SQLite orders NULL last when descending.
-        self::assertSame([5, 5, 0, null], $read->pluck('stock', ['stock' => 'DESC', 'id' => 'DESC']));
-        self::assertCount($read->count(), $read->pluck('price'));
+        self::assertSame([5, 5, 0, null], $this->products->pluck('stock', ['stock' => 'DESC', 'id' => 'DESC']));
+        self::assertCount($this->products->count(), $this->products->pluck('price'));
     }
 
     /** @param list<mixed> $expected */
     #[DataProvider('pluckedLists')]
     public function testPluckFollowsTheCriteriaOrderLimitAndOffsetOfRows(Closure $pluck, array $expected): void
     {
-        $read = $this->products;
-
-        self::assertSame($expected, $pluck($read));
+        self::assertSame($expected, $pluck($this->products));
         self::assertCount(1, $this->log->queries);
     }
 
@@ -207,17 +199,15 @@ final class PluckAndValueTest extends SqliteTestCase
 
     public function testAZeroLimitPlucksNothingWithoutSqlButStillValidatesTheRead(): void
     {
-        $read = $this->products;
-
-        self::assertSame([], $read->pluck('name', ['id' => 'ASC'], 0));
-        self::assertSame([], $read->where(['enabled' => true])->pluck('name', limit: 0, offset: 3));
+        self::assertSame([], $this->products->pluck('name', ['id' => 'ASC'], 0));
+        self::assertSame([], $this->products->where(['enabled' => true])->pluck('name', limit: 0, offset: 3));
         self::assertSame([], $this->log->queries);
 
         foreach (
             [
-                static fn(): array => $read->pluck('internal', limit: 0),
-                static fn(): array => $read->where(['internal' => 'x'])->pluck('name', limit: 0),
-                static fn(): array => $read->pluck('name', ['internal' => 'ASC'], 0),
+                fn(): array => $this->products->pluck('internal', limit: 0),
+                fn(): array => $this->products->where(['internal' => 'x'])->pluck('name', limit: 0),
+                fn(): array => $this->products->pluck('name', ['internal' => 'ASC'], 0),
             ] as $pluck
         ) {
             try {
@@ -264,7 +254,7 @@ final class PluckAndValueTest extends SqliteTestCase
 
         self::assertSame(
             [['uk'], ['uk', 'en'], ['uk', 1], ['uk', 2], ['uk', 'en', 2]],
-            array_map(static fn(array $query): array => array_values($query['params']), $this->log->queries),
+            $this->log->boundValues(),
         );
     }
 
@@ -294,16 +284,14 @@ final class PluckAndValueTest extends SqliteTestCase
 
     public function testOrdersByAFieldOfABelongsToTarget(): void
     {
-        $read = $this->products;
-
         // Zeta has products 1 and 5, Acme product 2; product 3 has no brand, which SQLite orders as NULL, first.
         self::assertSame(
             ['lamp', 'table', 'chair', 'desk'],
-            $read->pluck('name', ['brand.name' => 'ASC', 'id' => 'ASC']),
+            $this->products->pluck('name', ['brand.name' => 'ASC', 'id' => 'ASC']),
         );
-        self::assertSame([5, 1], $read->pluck('id', ['brand.name' => 'DESC', 'id' => 'DESC'], 2));
-        self::assertSame(5, $read->value('id', ['brand.name' => 'DESC', 'id' => 'DESC']));
-        self::assertSame('table', $read->where(['brand_id !=' => null])->value('name', ['brand.name' => 'ASC']));
+        self::assertSame([5, 1], $this->products->pluck('id', ['brand.name' => 'DESC', 'id' => 'DESC'], 2));
+        self::assertSame(5, $this->products->value('id', ['brand.name' => 'DESC', 'id' => 'DESC']));
+        self::assertSame('table', $this->products->where(['brand_id !=' => null])->value('name', ['brand.name' => 'ASC']));
 
         self::assertCount(4, $this->log->queries);
         foreach ($this->log->statements() as $sql) {
@@ -319,14 +307,12 @@ final class PluckAndValueTest extends SqliteTestCase
     #[DataProvider('unknownFields')]
     public function testAnUnknownFieldIsRejectedBeforeSqlNamingTheTable(string $field, string $message): void
     {
-        $read = $this->products;
-
         foreach (
             [
-                static fn(): array => $read->pluck($field),
-                static fn(): mixed => $read->value($field),
-                static fn(): array => $read->where(['id' => 1])->pluck($field, ['id' => 'ASC'], 1),
-                static fn(): mixed => $read->where(['id' => 999])->value($field),
+                fn(): array => $this->products->pluck($field),
+                fn(): mixed => $this->products->value($field),
+                fn(): array => $this->products->where(['id' => 1])->pluck($field, ['id' => 'ASC'], 1),
+                fn(): mixed => $this->products->where(['id' => 999])->value($field),
             ] as $call
         ) {
             try {
@@ -353,13 +339,11 @@ final class PluckAndValueTest extends SqliteTestCase
 
     public function testValueIsTheFieldOfTheFirstMatchingRowInTheOrderGiven(): void
     {
-        $read = $this->products;
-
-        self::assertSame('chair', $read->value('name', ['id' => 'ASC']));
-        self::assertSame('desk', $read->value('name', ['id' => 'DESC']));
-        self::assertSame('table', $read->where(['enabled' => false])->value('name', ['id' => 'ASC']));
-        self::assertSame(3, $read->where(['enabled' => true])->value('id', ['stock' => 'ASC']));
-        self::assertSame('0.05', $read->where(Filter::not(['price' => null]))->value('price', ['name' => 'DESC']));
+        self::assertSame('chair', $this->products->value('name', ['id' => 'ASC']));
+        self::assertSame('desk', $this->products->value('name', ['id' => 'DESC']));
+        self::assertSame('table', $this->products->where(['enabled' => false])->value('name', ['id' => 'ASC']));
+        self::assertSame(3, $this->products->where(['enabled' => true])->value('id', ['stock' => 'ASC']));
+        self::assertSame('0.05', $this->products->where(Filter::not(['price' => null]))->value('price', ['name' => 'DESC']));
 
         self::assertCount(5, $this->log->queries);
         // One statement each, limited to the row it answers from.
@@ -373,21 +357,19 @@ final class PluckAndValueTest extends SqliteTestCase
 
     public function testValueIsNullBothWithoutARowAndForANullFieldWhichExistsTellsApart(): void
     {
-        $read = $this->products;
-
         // No row: no product has the ID, and product 4 is soft-deleted.
-        self::assertNull($read->where(['id' => 999])->value('stock'));
-        self::assertFalse($read->where(['id' => 999])->exists());
-        self::assertNull($read->where(['id' => 4])->value('stock'));
-        self::assertFalse($read->where(['id' => 4])->exists());
+        self::assertNull($this->products->where(['id' => 999])->value('stock'));
+        self::assertFalse($this->products->where(['id' => 999])->exists());
+        self::assertNull($this->products->where(['id' => 4])->value('stock'));
+        self::assertFalse($this->products->where(['id' => 4])->exists());
 
         // A row whose field is NULL.
-        self::assertNull($read->where(['id' => 2])->value('stock'));
-        self::assertTrue($read->where(['id' => 2])->exists());
+        self::assertNull($this->products->where(['id' => 2])->value('stock'));
+        self::assertTrue($this->products->where(['id' => 2])->exists());
 
         // The first row decides: its NULL is the answer, though the next row has a value.
-        self::assertNull($read->where(['id >' => 1])->value('stock', ['id' => 'ASC']));
-        self::assertSame(0, $read->where(['id >' => 2])->value('stock', ['id' => 'ASC']));
+        self::assertNull($this->products->where(['id >' => 1])->value('stock', ['id' => 'ASC']));
+        self::assertSame(0, $this->products->where(['id >' => 2])->value('stock', ['id' => 'ASC']));
     }
 
     #[DataProvider('emptyLookingValues')]

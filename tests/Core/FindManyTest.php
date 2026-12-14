@@ -91,7 +91,7 @@ final class FindManyTest extends SqliteTestCase
         );
         self::assertSame('sku-20', $found[20]->sku);
         self::assertCount(1, $this->log->queries);
-        self::assertSame([[3, 20]], $this->boundValues());
+        self::assertSame([[3, 20]], $this->log->boundValues());
         $sql = $this->log->queries[0]['sql'];
         self::assertStringContainsString('"br_base"."id" IN (?, ?)', $sql);
         self::assertStringNotContainsString('unmapped', $sql);
@@ -114,7 +114,7 @@ final class FindManyTest extends SqliteTestCase
         self::assertSame([0, 3], array_keys($found));
         self::assertSame(['sku-0', 'sku-3'], array_column($found, 'sku'));
         self::assertSame(2, $hydrations);
-        self::assertSame([[0, 3, 11, 999]], $this->boundValues());
+        self::assertSame([[0, 3, 11, 999]], $this->log->boundValues());
     }
 
     public function testIdsWithoutAnyRowReturnNothingFromOneStatement(): void
@@ -207,11 +207,11 @@ final class FindManyTest extends SqliteTestCase
             array_column($found, 'sku'),
         );
         self::assertCount($statements, $this->log->queries);
-        foreach ($this->boundValues() as $values) {
+        foreach ($this->log->boundValues() as $values) {
             self::assertLessThanOrEqual($limit, count($values));
         }
         // Every key is bound once, in ascending order across the statements.
-        self::assertSame([-7, 0, 3, 5, 11, 20, 80, 999], array_merge(...$this->boundValues()));
+        self::assertSame([-7, 0, 3, 5, 11, 20, 80, 999], array_merge(...$this->log->boundValues()));
     }
 
     public static function parameterLimits(): iterable
@@ -229,7 +229,7 @@ final class FindManyTest extends SqliteTestCase
     {
         $this->items(3)->findMany([80, 3, 5, -7, 999, 20, 0, 11]);
 
-        self::assertSame([[-7, 0, 3], [5, 11, 20], [80, 999]], $this->boundValues());
+        self::assertSame([[-7, 0, 3], [5, 11, 20], [80, 999]], $this->log->boundValues());
         foreach ($this->log->statements() as $sql) {
             self::assertStringContainsString('ORDER BY "br_base"."id" ASC', $sql);
         }
@@ -242,13 +242,13 @@ final class FindManyTest extends SqliteTestCase
         // The default locale takes one of the three parameters of a statement.
         $found = $items->findMany([20, 3, 0, 80, -7]);
         self::assertSame([-7, 0, 3, 20, 80], array_keys($found));
-        self::assertSame([['en', -7, 0], ['en', 3, 20], ['en', 80]], $this->boundValues());
+        self::assertSame([['en', -7, 0], ['en', 3, 20], ['en', 80]], $this->log->boundValues());
 
         // A locale with a fallback takes two.
         $this->log->reset();
         $found = $items->withLocale('uk', 'en')->findMany([20, 3, 0]);
         self::assertSame([0 => 'Zero', 3 => 'Try', 20 => 'Dvadtsiat'], array_column($found, 'name', 'id'));
-        self::assertSame([['uk', 'en', 0], ['uk', 'en', 3], ['uk', 'en', 20]], $this->boundValues());
+        self::assertSame([['uk', 'en', 0], ['uk', 'en', 3], ['uk', 'en', 20]], $this->log->boundValues());
     }
 
     public function testAStatementReadsAtMostFiveThousandKeys(): void
@@ -375,7 +375,7 @@ final class FindManyTest extends SqliteTestCase
         // Two statements of two items each, and each statement has an item of either category.
         $found = $items->with(['category'])->findMany([-7, 0, 3, 20]);
 
-        self::assertSame([[-7, 0], [3, 20], [10, 20]], $this->boundValues());
+        self::assertSame([[-7, 0], [3, 20], [10, 20]], $this->log->boundValues());
         self::assertSame(
             [-7 => 'Tables', 0 => 'Chairs', 3 => 'Tables', 20 => 'Chairs'],
             array_map(static fn(object $item): string => $item->category->name, $found),
@@ -398,7 +398,7 @@ final class FindManyTest extends SqliteTestCase
             [-7 => ['delta'], 0 => [], 3 => ['alpha', 'bravo'], 20 => ['charlie'], 80 => []],
             array_map(static fn(object $item): array => array_column($item->notes, 'body'), $found),
         );
-        self::assertSame([['en', -7, 0, 3, 20], ['en', 80], [-7, 0, 3, 20, 80]], $this->boundValues());
+        self::assertSame([['en', -7, 0, 3, 20], ['en', 80], [-7, 0, 3, 20, 80]], $this->log->boundValues());
     }
 
     public function testRelationKeysBeyondTheParameterLimitAreSplitByTheLimitNotByTheItemStatements(): void
@@ -411,7 +411,7 @@ final class FindManyTest extends SqliteTestCase
         );
         // Three statements read the five items and three more their notes: the keys of the notes are the
         // five item IDs again, which the same limit splits the same way.
-        self::assertSame([[-7, 0], [3, 5], [20], [-7, 0], [3, 5], [20]], $this->boundValues());
+        self::assertSame([[-7, 0], [3, 5], [20], [-7, 0], [3, 5], [20]], $this->log->boundValues());
         self::assertSame(
             ['items', 'items', 'items', 'notes', 'notes', 'notes'],
             array_map(
@@ -494,7 +494,7 @@ final class FindManyTest extends SqliteTestCase
             [3 => 'Try', 80 => 'Eighty'],
             array_column($items->withLocale('uk', 'en')->findMany([80, 3]), 'name', 'id'),
         );
-        self::assertSame([['en', 3, 80], ['uk', 3, 80], ['uk', 'en', 3, 80]], $this->boundValues());
+        self::assertSame([['en', 3, 80], ['uk', 3, 80], ['uk', 'en', 3, 80]], $this->log->boundValues());
     }
 
     public function testWithoutALocaleTranslatedFieldsAreNullAndNoTranslationIsJoined(): void
@@ -503,7 +503,7 @@ final class FindManyTest extends SqliteTestCase
 
         self::assertSame([3 => null, 80 => null], array_column($items->findMany([80, 3]), 'name', 'id'));
         self::assertStringNotContainsString('item_translations', $this->log->queries[0]['sql']);
-        self::assertSame([[3, 80]], $this->boundValues());
+        self::assertSame([[3, 80]], $this->log->boundValues());
     }
 
     /** @param list<int> $expected */
@@ -549,7 +549,7 @@ final class FindManyTest extends SqliteTestCase
         self::assertSame(['-3', '7'], array_column($found, 'code'));
         // The integer 7 and the string "7" are one ID, bound once as a string; "007" is another, not asked for.
         self::assertCount(1, $this->log->queries);
-        $bound = $this->boundValues()[0];
+        $bound = $this->log->boundValues()[0];
         sort($bound, SORT_STRING);
         self::assertSame(['-3', '7'], $bound);
     }
@@ -559,10 +559,10 @@ final class FindManyTest extends SqliteTestCase
         $found = $this->codes(2)->findMany(['abc', '7', '007', '-3', '1.5', 'missing']);
 
         self::assertCount(3, $this->log->queries);
-        foreach ($this->boundValues() as $values) {
+        foreach ($this->log->boundValues() as $values) {
             self::assertCount(2, $values);
         }
-        $bound = array_merge(...$this->boundValues());
+        $bound = array_merge(...$this->log->boundValues());
         sort($bound, SORT_STRING);
         self::assertSame(['-3', '007', '1.5', '7', 'abc', 'missing'], $bound);
         // The order across statements is that of the database within each, so the entries are looked up by key.
@@ -587,7 +587,6 @@ final class FindManyTest extends SqliteTestCase
                 return (object) $row;
             },
             primaryKey: 'handle',
-            generatedId: false,
             relations: ['category' => self::itemMapping()->relation('category')],
         ));
 
@@ -605,7 +604,6 @@ final class FindManyTest extends SqliteTestCase
             columns: ['handle' => Types::STRING, 'label' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
             primaryKey: 'handle',
-            generatedId: false,
         ));
 
         // The column compares without case, so both spellings name the row stored as "Ada".
@@ -735,19 +733,6 @@ final class FindManyTest extends SqliteTestCase
         self::fail('The IDs must be rejected.');
     }
 
-    /**
-     * The values each logged statement bound, in the order of its placeholders.
-     *
-     * @return list<list<mixed>>
-     */
-    private function boundValues(): array
-    {
-        return array_map(
-            static fn(array $query): array => array_values($query['params']),
-            $this->log->queries,
-        );
-    }
-
     private function items(?int $parameterLimit = null, bool $translated = false, ?Closure $hydrate = null): Repository
     {
         return new Repository(
@@ -763,7 +748,6 @@ final class FindManyTest extends SqliteTestCase
             columns: ['code' => Types::STRING, 'label' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
             primaryKey: 'code',
-            generatedId: false,
         ));
     }
 

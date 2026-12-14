@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Internal;
 
-use Solo\Repository\Database;
+use Doctrine\DBAL\Result;
 
 /**
  * INSERT statements for validated rows. The first row determines the order of every tuple.
@@ -13,16 +13,13 @@ use Solo\Repository\Database;
  */
 final readonly class Insert
 {
-    private Sql $sql;
-
     /** @param array<string, string> $types DBAL column types by name. */
     public function __construct(
-        private Database $db,
+        private Sql $sql,
         private string $table,
         private array $types,
         private ?string $primaryKey = null,
     ) {
-        $this->sql = $db->sql;
     }
 
     /** @param array<string, mixed> $row */
@@ -30,18 +27,18 @@ final readonly class Insert
     {
         assert($this->primaryKey !== null);
         $dialect = $this->sql->requireDialect('Generated IDs');
-        $columns = array_keys($row);
-        $statement = $this->statement($columns, 1);
-        $types = array_map(fn (string $column) => $this->types[$column], $columns);
         if ($dialect === Dialect::PostgreSQL) {
-            return $this->db->fetchValue(
-                $statement . ' RETURNING ' . $this->sql->quote($this->primaryKey),
+            $columns = array_keys($row);
+
+            return $this->sql->query(
+                $this->statement($columns, 1) . ' RETURNING ' . $this->sql->quote($this->primaryKey),
                 array_values($row),
-                $types,
+                array_map(fn (string $column) => $this->types[$column], $columns),
+                static fn (Result $result) => $result->fetchNumeric()[0] ?? null,
             );
         }
 
-        $this->db->execute($statement, array_values($row), $types);
+        $this->execute([$row]);
 
         return $this->sql->lastInsertId();
     }
@@ -91,6 +88,17 @@ final readonly class Insert
     }
 
     /**
+     * Skips the rows whose key is stored already; a platform without upserts inserts them all.
+     *
+     * @param non-empty-list<array<string, mixed>> $rows
+     * @param non-empty-list<string> $key
+     */
+    public function insertMissing(array $rows, array $key): int
+    {
+        return $this->sql->dialect() === null ? $this->execute($rows) : $this->upsert($rows, $key, []);
+    }
+
+    /**
      * @param non-empty-list<array<string, mixed>> $rows
      * @param positive-int $batchSize
      * @param array<string, mixed> $extra
@@ -122,13 +130,13 @@ final readonly class Insert
                     $types[] = $this->types[$column];
                 }
                 $statement = $this->statement($columns, count($chunk), $alias) . $clause;
-                $affected += $this->db->execute($statement, $params, $types);
+                $affected += $this->sql->statement($statement, $params, $types);
             }
 
             return $affected;
         };
 
-        return count($chunks) === 1 ? $insert() : $this->db->transaction($insert);
+        return count($chunks) === 1 ? $insert() : $this->sql->transaction($insert);
     }
 
     /** @param list<string> $columns */

@@ -113,6 +113,26 @@ final class DatabaseTest extends TestCase
         self::assertSame(1000, Database::fromDbal($connection, 1000)->sql->parameterLimit());
     }
 
+    /** @param array<string, mixed> $criteria */
+    #[DataProvider('criteriaWithoutValues')]
+    public function testAStatementWithoutParametersIsBuiltWithoutConnecting(array $criteria): void
+    {
+        $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
+        $products = new Repository(Database::fromDbal($connection), $this->productMapping());
+
+        $query = $products->where($criteria)->dbalQuery('p');
+
+        self::assertSame([], $query->getParameters());
+        self::assertFalse($connection->isConnected());
+    }
+
+    /** @return iterable<string, array{array<string, mixed>}> */
+    public static function criteriaWithoutValues(): iterable
+    {
+        yield 'no criteria' => [[]];
+        yield 'IS NULL' => [['id' => null]];
+    }
+
     public function testInternalKeyListsAreCappedWithinTheParameterBudget(): void
     {
         $database = Database::fromDbal($this->connection(new PostgreSQLPlatform()))->sql;

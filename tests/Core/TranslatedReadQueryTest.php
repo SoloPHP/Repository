@@ -488,7 +488,6 @@ final class TranslatedReadQueryTest extends SqliteTestCase
             columns: ['key' => Types::STRING, 'language' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
             primaryKey: 'key',
-            generatedId: false,
             translations: new Translations(
                 table: 'group',
                 foreignKey: 'key',

@@ -68,6 +68,11 @@ final readonly class RowMapper
         return $row;
     }
 
+    public function convertValue(string $field, mixed $value): mixed
+    {
+        return $this->convert([$field => $value])[$field];
+    }
+
     /**
      * @param array<string, mixed> $row Already converted DBAL values.
      * @return T

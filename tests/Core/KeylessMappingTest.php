@@ -50,7 +50,6 @@ final class KeylessMappingTest extends SqliteTestCase
             ['code' => Types::STRING, 'name' => Types::STRING],
             self::object(...),
             primaryKey: 'code',
-            generatedId: false,
         );
         $this->stocks = new Repository($this->db, $this->stockMapping());
         $this->stocks->insertMany([
@@ -69,26 +68,25 @@ final class KeylessMappingTest extends SqliteTestCase
         self::assertFalse($mapping->generatedId);
 
         self::assertSame(1, $this->stocks->insert(['product_id' => 2, 'store_id' => 2, 'quantity' => 4]));
-        $read = $this->stocks;
         self::assertSame(
             [[1, 1, 5], [1, 2, 2], [2, 1, 7], [2, 2, 4], [3, 3, 1]],
             array_map(
                 static fn (object $stock): array => [$stock->product_id, $stock->store_id, $stock->quantity],
-                $read->all(orderBy: ['product_id' => 'ASC', 'store_id' => 'ASC']),
+                $this->stocks->all(orderBy: ['product_id' => 'ASC', 'store_id' => 'ASC']),
             ),
         );
-        self::assertSame(2, $read->where(['product_id' => 1])->count());
-        self::assertSame(19, $read->sum('quantity'));
+        self::assertSame(2, $this->stocks->where(['product_id' => 1])->count());
+        self::assertSame(19, $this->stocks->sum('quantity'));
 
         self::assertSame(1, $this->stocks->updateBy(['product_id' => 1, 'store_id' => 2], ['quantity' => 9]));
-        self::assertSame([['quantity' => 9]], $read->where(['product_id' => 1, 'store_id' => 2])->rows(['quantity']));
-        self::assertSame(3, (int) $read->where(['quantity >=' => 5])->dbalQuery('s')->select('COUNT(*)')->fetchOne());
+        self::assertSame([['quantity' => 9]], $this->stocks->where(['product_id' => 1, 'store_id' => 2])->rows(['quantity']));
+        self::assertSame(3, (int) $this->stocks->where(['quantity >=' => 5])->dbalQuery('s')->select('COUNT(*)')->fetchOne());
 
         self::assertSame(1, $this->stocks->deleteBy(['product_id' => 3, 'store_id' => 3]));
-        self::assertSame(4, $read->count());
-        self::assertSame(1, $read->withVisibility(Visibility::Deleted)->count());
+        self::assertSame(4, $this->stocks->count());
+        self::assertSame(1, $this->stocks->withVisibility(Visibility::Deleted)->count());
         self::assertSame(1, $this->stocks->purgeBy(['product_id' => 3]));
-        self::assertSame(4, $read->withVisibility(Visibility::All)->count());
+        self::assertSame(4, $this->stocks->withVisibility(Visibility::All)->count());
     }
 
     #[DataProvider('operationsById')]
@@ -344,7 +342,6 @@ final class KeylessMappingTest extends SqliteTestCase
             ['code' => Types::STRING, 'name' => Types::STRING],
             self::object(...),
             primaryKey: 'code',
-            generatedId: false,
             relations: ['stocks' => new HasMany(
                 fn (): Mapping => $this->stockMapping(),
                 'currency_code',

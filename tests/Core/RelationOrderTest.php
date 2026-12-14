@@ -53,11 +53,9 @@ final class RelationOrderTest extends SqliteTestCase
 
     public function testOrdersByAFieldOfABelongsToTarget(): void
     {
-        $read = $this->products;
-
         // SQLite orders NULL first; a product without a category orders as one with a NULL name.
-        self::assertSame([3, 2, 5, 4, 1], self::ids($read->all(['category.name' => 'ASC', 'id' => 'ASC'])));
-        self::assertSame([1, 4, 2, 5, 3], self::ids($read->all(['category.name' => 'DESC', 'id' => 'ASC'])));
+        self::assertSame([3, 2, 5, 4, 1], self::ids($this->products->all(['category.name' => 'ASC', 'id' => 'ASC'])));
+        self::assertSame([1, 4, 2, 5, 3], self::ids($this->products->all(['category.name' => 'DESC', 'id' => 'ASC'])));
         self::assertStringContainsString(
             'LEFT JOIN "categories" br_base_order1 ON "br_base_order1"."id" = "br_base"."category_id"'
             . ' WHERE 1 = 1 ORDER BY "br_base_order1"."name" ASC, "br_base"."id" ASC',

@@ -45,12 +45,11 @@ final class PredicateCompiler
             return $predicate;
         }
 
-        // Reject oversized criteria before binding them; translation joins bind their locales while rendering.
+        // Reject oversized criteria before binding them. Rendering a read may also bind locales,
+        // which ReadExecutor counts on the finished statement.
         $this->sql->assertParameters(Sql::boundCount($this->builder) + self::countValues($predicate));
-        $sql = $this->render($predicate, $this->fields);
-        $this->sql->assertParameters(Sql::boundCount($this->builder));
 
-        return $sql;
+        return $this->render($predicate, $this->fields);
     }
 
     /**
@@ -203,10 +202,7 @@ final class PredicateCompiler
             $query->where($relation->joinCondition($this->sql, $parent->alias, $owner, $alias, $target));
         }
 
-        $visibility = SoftDelete::condition($target, $exists->visibility, $fields->expression(...));
-        if ($visibility !== null) {
-            $query->andWhere($visibility);
-        }
+        SoftDelete::restrict($query, $target, $exists->visibility, $fields->expression(...));
 
         if ($exists->criteria !== null) {
             $query->andWhere($this->render($exists->criteria, $fields));

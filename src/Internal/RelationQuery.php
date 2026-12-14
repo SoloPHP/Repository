@@ -60,21 +60,23 @@ final readonly class RelationQuery
         );
         $this->query = $this->target->selectAll($load->orderBy ?: $relation->orderBy);
         $this->batchSize = $this->sql->keyBatchSize(Sql::boundCount($this->query));
-        $this->ownerAlias = $join ? $this->joinOwners($relation) : null;
 
-        if ($join || $relation instanceof BelongsToMany) {
-            $key = $owner->mapping->requirePrimaryKey('Matching relation owners');
-            $this->keyType = $owner->mapping->columnType($key);
-        } else {
-            $this->keyType = $mapping->columnType($this->targetColumn);
-        }
-
+        // Three ways to match: through the pivot, by the joined owner, or by the target column itself.
         if ($relation instanceof BelongsToMany) {
+            $this->ownerAlias = null;
             $this->links = $this->prepareLinks($relation);
-        } else {
+            $this->keyType = $owner->mapper->key('Matching relation owners')->type;
+        } elseif ($join) {
+            $this->ownerAlias = $this->joinOwners($relation);
             $this->links = null;
-            $column = $join ? $this->ownerKey() : $this->sql->qualified(ReadExecutor::ALIAS, $this->targetColumn);
-            $this->query->andWhere($column . ' IN (:br_keys)');
+            $this->keyType = $owner->mapper->key('Matching relation owners')->type;
+            $this->query->andWhere($this->sql->keysIn($this->ownerKey()));
+        } else {
+            $this->ownerAlias = null;
+            $this->links = null;
+            $this->keyType = $mapping->columnType($this->targetColumn);
+            $column = $this->sql->qualified(ReadExecutor::ALIAS, $this->targetColumn);
+            $this->query->andWhere($this->sql->keysIn($column));
         }
     }
 
@@ -208,23 +210,22 @@ final readonly class RelationQuery
     /** @param BelongsToMany<object, object> $relation */
     private function prepareLinks(BelongsToMany $relation): QueryBuilder
     {
-        // Bind owners, so even a large collection stays in one ordered result.
-        $links = $this->pivot($relation)
-            ->select(
-                $this->ownerKey() . ' AS br_owner_id',
-                $this->sql->qualified('br_target', $this->targetColumn) . ' AS br_target_id',
-            )
+        // Keep the target key on the left so its collation governs both comparisons.
+        $pivotKey = $this->sql->qualified('br_pivot', $relation->relatedPivotKey);
+        $targetKey = $this->sql->qualified(ReadExecutor::ALIAS, $this->targetColumn);
+        $targetIds = $this->pivot($relation)->select($pivotKey);
+        $this->query->andWhere($targetKey . ' IN (' . $targetIds->getSQL() . ')');
+
+        $storedKey = $this->sql->qualified('br_target', $this->targetColumn);
+
+        return $this->pivot($relation)
+            ->select($this->ownerKey() . ' AS br_owner_id', $storedKey . ' AS br_target_id')
             ->innerJoin(
                 'br_pivot',
                 $this->sql->quote($this->target->mapping->table),
                 'br_target',
-                $this->targetJoin($relation, 'br_target'),
+                $storedKey . ' = ' . $pivotKey,
             );
-        $pivot = $this->pivot($relation)->select('1')
-            ->andWhere($this->targetJoin($relation, ReadExecutor::ALIAS));
-        $this->query->andWhere('EXISTS (' . $pivot->getSQL() . ')');
-
-        return $links;
     }
 
     /**
@@ -252,8 +253,8 @@ final readonly class RelationQuery
     }
 
     /**
-     * Both the pivot read and the target's EXISTS restrict the same owners. A subquery
-     * binds its parameters on the enclosing SELECT.
+     * The pivot read and the IN subquery use the same owner batch.
+     * The enclosing target SELECT binds the subquery's owner IDs.
      *
      * @param BelongsToMany<object, object> $via
      */
@@ -267,14 +268,7 @@ final readonly class RelationQuery
                 $this->ownerKey() . ' = ' . $this->sql->qualified('br_pivot', $via->foreignPivotKey),
             );
 
-        return $pivot->where($this->ownerKey() . ' IN (:br_keys)');
-    }
-
-    /** @param BelongsToMany<object, object> $via */
-    private function targetJoin(BelongsToMany $via, string $alias): string
-    {
-        return $this->sql->qualified($alias, $this->targetColumn)
-            . ' = ' . $this->sql->qualified('br_pivot', $via->relatedPivotKey);
+        return $pivot->where($this->sql->keysIn($this->ownerKey()));
     }
 
     private function ownerKey(): string

@@ -93,12 +93,10 @@ final class EmptyFilterTest extends SqliteTestCase
 
     public function testTheStatementOfAllOfNothingHasAConstantTrueWhereAndNoParameters(): void
     {
-        $read = $this->posts;
-
-        self::assertSame(4, $read->where(Filter::all())->count());
-        self::assertSame([1, 2, 3, 5], $read->where(Filter::all())->pluck('id', ['id' => 'ASC']));
-        self::assertSame(0, $read->where(Filter::not(Filter::all()))->count());
-        self::assertSame(5, $read->withVisibility(Visibility::All)->where(Filter::all())->count());
+        self::assertSame(4, $this->posts->where(Filter::all())->count());
+        self::assertSame([1, 2, 3, 5], $this->posts->where(Filter::all())->pluck('id', ['id' => 'ASC']));
+        self::assertSame(0, $this->posts->where(Filter::not(Filter::all()))->count());
+        self::assertSame(5, $this->posts->withVisibility(Visibility::All)->where(Filter::all())->count());
 
         self::assertSame([
             [
@@ -148,15 +146,14 @@ final class EmptyFilterTest extends SqliteTestCase
         array|Filter $plain,
         array $ids,
     ): void {
-        $read = $this->posts;
 
-        self::assertSame($ids, $read->where($plain)->pluck('id', ['id' => 'ASC']));
-        self::assertSame(count($ids), $read->where($plain)->count());
+        self::assertSame($ids, $this->posts->where($plain)->pluck('id', ['id' => 'ASC']));
+        self::assertSame(count($ids), $this->posts->where($plain)->count());
         $statements = $this->log->queries;
         $this->log->reset();
 
-        self::assertSame($ids, $read->where($nested)->pluck('id', ['id' => 'ASC']));
-        self::assertSame(count($ids), $read->where($nested)->count());
+        self::assertSame($ids, $this->posts->where($nested)->pluck('id', ['id' => 'ASC']));
+        self::assertSame(count($ids), $this->posts->where($nested)->count());
         self::assertSame($statements, $this->log->queries);
     }
 
@@ -237,15 +234,14 @@ final class EmptyFilterTest extends SqliteTestCase
         Filter $bare,
         array $ids,
     ): void {
-        $read = $this->posts;
 
-        self::assertSame($ids, $read->where($bare)->pluck('id', ['id' => 'ASC']));
-        self::assertTrue($read->where($bare)->exists());
+        self::assertSame($ids, $this->posts->where($bare)->pluck('id', ['id' => 'ASC']));
+        self::assertTrue($this->posts->where($bare)->exists());
         $statements = $this->log->queries;
         $this->log->reset();
 
-        self::assertSame($ids, $read->where($ofNothing)->pluck('id', ['id' => 'ASC']));
-        self::assertTrue($read->where($ofNothing)->exists());
+        self::assertSame($ids, $this->posts->where($ofNothing)->pluck('id', ['id' => 'ASC']));
+        self::assertTrue($this->posts->where($ofNothing)->exists());
         self::assertSame($statements, $this->log->queries);
         self::assertStringContainsString('EXISTS (SELECT 1 FROM', $statements[0]['sql']);
         self::assertStringNotContainsString('1 = 1', $statements[0]['sql']);
@@ -276,12 +272,10 @@ final class EmptyFilterTest extends SqliteTestCase
 
     public function testARelatedFilterOfNotAllMatchesNoOwnerWithoutASubquery(): void
     {
-        $read = $this->posts;
-
-        self::assertSame([], $read->where(Filter::related('comments', Filter::not(Filter::all())))->pluck('id'));
+        self::assertSame([], $this->posts->where(Filter::related('comments', Filter::not(Filter::all())))->pluck('id'));
         self::assertSame(
             [1, 2, 3, 5],
-            $read->where(Filter::not(Filter::related('comments', Filter::not(Filter::all()))))->pluck('id', ['id' => 'ASC']),
+            $this->posts->where(Filter::not(Filter::related('comments', Filter::not(Filter::all()))))->pluck('id', ['id' => 'ASC']),
         );
 
         self::assertSame([

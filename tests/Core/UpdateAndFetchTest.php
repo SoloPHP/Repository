@@ -408,7 +408,6 @@ final class UpdateAndFetchTest extends SqliteTestCase
             columns: ['code' => Types::STRING, 'name' => Types::STRING, 'decimals' => Types::INTEGER],
             hydrate: static fn(array $row): WriteCurrency => new WriteCurrency(...$row),
             primaryKey: 'code',
-            generatedId: false,
         ));
 
         $euro = $currencies->updateAndFetch('EUR', ['decimals' => 3]);

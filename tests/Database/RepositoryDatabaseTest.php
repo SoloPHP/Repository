@@ -154,9 +154,8 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             ['sku' => 'b', 'amount' => '2.00', 'active' => false, 'occurred_at' => $dates[1]],
             ['sku' => 'c', 'amount' => '3.25', 'active' => true, 'occurred_at' => $dates[2]],
         ]);
-        $read = $this->repository;
-        $skus = static fn (array $criteria): array => array_column(
-            $read->where($criteria)->rows(['sku'], ['sku' => 'ASC']),
+        $skus = fn (array $criteria): array => array_column(
+            $this->repository->where($criteria)->rows(['sku'], ['sku' => 'ASC']),
             'sku',
         );
 
@@ -184,11 +183,10 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             static fn (string $value): array => ['code' => $value, 'latin' => $value],
             ['50%', '50x', 'a_b', 'axb', 'C:\\dir', 'C:dir', 'end\\'],
         ));
-        $read = $repository;
-        $assertMatches = static function () use ($read): void {
+        $assertMatches = static function () use ($repository): void {
             foreach (['code', 'latin'] as $field) {
                 $values = static fn (string $operator, string $pattern): array => array_column(
-                    $read->where([$field . ' ' . $operator => $pattern])->rows([$field], ['id' => 'ASC']),
+                    $repository->where([$field . ' ' . $operator => $pattern])->rows([$field], ['id' => 'ASC']),
                     $field,
                 );
                 self::assertSame(['50%', '50x'], $values('LIKE', '50%'));
@@ -563,16 +561,15 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             ['sku' => 'c', 'amount' => '5.00', 'occurred_at' => null],
         ]);
         $repository->deleteBy(['sku' => 'c']);
-        $query = $repository;
 
-        self::assertSame('13.00', $query->sum('amount'));
-        self::assertSame('0.70', $query->min('amount'));
-        self::assertSame(6.5, $query->avg('amount'));
-        self::assertSame('2026-03-04 05:06:07', $query->max('occurred_at')?->format('Y-m-d H:i:s'));
-        self::assertSame('18.00', $query->withVisibility(Visibility::All)->sum('amount'));
-        self::assertSame('0', $query->where(['sku' => 'missing'])->sum('amount'));
-        self::assertNull($query->where(['sku' => 'missing'])->max('occurred_at'));
-        self::assertNull($query->where(['sku' => 'missing'])->avg('amount'));
+        self::assertSame('13.00', $repository->sum('amount'));
+        self::assertSame('0.70', $repository->min('amount'));
+        self::assertSame(6.5, $repository->avg('amount'));
+        self::assertSame('2026-03-04 05:06:07', $repository->max('occurred_at')?->format('Y-m-d H:i:s'));
+        self::assertSame('18.00', $repository->withVisibility(Visibility::All)->sum('amount'));
+        self::assertSame('0', $repository->where(['sku' => 'missing'])->sum('amount'));
+        self::assertNull($repository->where(['sku' => 'missing'])->max('occurred_at'));
+        self::assertNull($repository->where(['sku' => 'missing'])->avg('amount'));
     }
 
     public function testPagesBreakTiesByTheKeyAndCountOnTheServer(): void
@@ -585,17 +582,16 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         }
         $repository->insertAndGetId(['sku' => 'e', 'occurred_at' => new DateTimeImmutable('2026-01-03 03:04:05')]);
         $repository->deleteBy(['sku' => 'b']);
-        $read = $repository;
         $request = static fn(int $page): PageRequest => new PageRequest($page, 2, ['occurred_at' => 'DESC']);
 
-        $pages = array_map(static fn(int $page) => $read->page($request($page)), [1, 2, 3]);
+        $pages = array_map(static fn(int $page) => $repository->page($request($page)), [1, 2, 3]);
 
         self::assertSame(
             [['e', 'd'], ['c', 'a'], []],
             array_map(static fn($page): array => array_column($page->items, 'sku'), $pages),
         );
         self::assertSame([4, 4, 4], array_column($pages, 'total'));
-        $all = $read->withVisibility(Visibility::All)->page($request(3));
+        $all = $repository->withVisibility(Visibility::All)->page($request(3));
         self::assertSame([['a'], 5], [array_column($all->items, 'sku'), $all->total]);
     }
 
@@ -622,20 +618,19 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             ['product_id' => 2, 'store_code' => 'south', 'quantity' => 3],
             ['product_id' => 3, 'store_code' => 'north', 'quantity' => 8],
         ]);
-        $read = $repository;
         $keys = static fn($page): array => array_map(
             static fn(object $stock): string => $stock->product_id . ':' . $stock->store_code,
             $page->items,
         );
 
         $pages = array_map(
-            static fn(int $page) => $read->page(new PageRequest($page, 2, ['quantity' => 'DESC'])),
+            static fn(int $page) => $repository->page(new PageRequest($page, 2, ['quantity' => 'DESC'])),
             [1, 2, 3],
         );
 
         self::assertSame([['3:north', '2:north'], ['1:south', '1:north'], ['2:south']], array_map($keys, $pages));
         self::assertSame([5, 5, 5], array_column($pages, 'total'));
-        self::assertSame(['2:north', '2:south'], $keys($read->page(new PageRequest(2, 2))));
+        self::assertSame(['2:north', '2:south'], $keys($repository->page(new PageRequest(2, 2))));
     }
 
     public function testQueryBuilderMatchesUnquotedAliasReferencesOnTheServer(): void
