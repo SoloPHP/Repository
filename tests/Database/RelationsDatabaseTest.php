@@ -6,15 +6,15 @@ namespace Solo\Repository\Tests\Database;
 
 use Closure;
 use Doctrine\DBAL\Exception\DeadlockException;
-use Doctrine\DBAL\Exception\DriverException;
 use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
-use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\TransactionIsolationLevel;
 use Doctrine\DBAL\Types\Types;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Solo\Repository\Database;
+use Solo\Repository\DatabaseException;
 use Solo\Repository\Filter;
 use Solo\Repository\Load;
 use Solo\Repository\Mapping;
@@ -52,7 +52,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             'category', 'profile',
             new Load('notes', orderBy: ['body' => 'ASC']),
             new Load('tags', orderBy: ['name' => 'ASC']),
-        ])->findBy(orderBy: ['id' => 'ASC']);
+        ])->all(orderBy: ['id' => 'ASC']);
 
         self::assertSame([1, 2, 3, 4], self::ids($items));
         self::assertCount(6, $this->log->selects());
@@ -73,7 +73,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         $items = $this->items->withLocale('uk', 'en')->with([
             'category',
             new Load('tags', criteria: ['name IN' => ['Zulu', 'Beta UK']], orderBy: ['name' => 'ASC']),
-        ])->findBy(orderBy: ['id' => 'ASC'], limit: 2);
+        ])->all(orderBy: ['id' => 'ASC'], limit: 2);
 
         self::assertCount(4, $this->log->selects());
         self::assertSame([1, 2], self::ids($items));
@@ -89,7 +89,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
     {
         $query = $this->items->withLocale('uk', 'en')->with(['category.parent']);
         $criteria = Filter::related('category.parent', ['name' => 'Parent EN']);
-        $items = $query->findBy($criteria, ['id' => 'ASC']);
+        $items = $query->where($criteria)->all(['id' => 'ASC']);
 
         self::assertSame([1, 2], self::ids($items));
         self::assertCount(3, $this->log->selects());
@@ -117,28 +117,28 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         $criteria = ['category_id IN' => [10, 30]];
         $read = $this->items->withLocale('uk', 'en');
 
-        self::assertSame([6, 1, 2], self::ids($read->findBy($criteria, ['category.name' => 'ASC', 'id' => 'ASC'])));
-        self::assertSame([1, 2, 6], self::ids($read->findBy($criteria, ['category.name' => 'DESC', 'id' => 'ASC'])));
+        self::assertSame([6, 1, 2], self::ids($read->where($criteria)->all(['category.name' => 'ASC', 'id' => 'ASC'])));
+        self::assertSame([1, 2, 6], self::ids($read->where($criteria)->all(['category.name' => 'DESC', 'id' => 'ASC'])));
         // Without a locale of its own the read orders in the default locale of the items.
         self::assertSame(
             [1, 2, 6],
-            self::ids($this->items->read()->findBy($criteria, ['category.name' => 'ASC', 'id' => 'ASC'])),
+            self::ids($this->items->where($criteria)->all(['category.name' => 'ASC', 'id' => 'ASC'])),
         );
         // Category 30 belongs to category 10, whose own parent has no Ukrainian name.
         self::assertSame([1, 2, 6], array_column(
-            $read->rows(['id'], $criteria, ['category.parent.name' => 'DESC', 'id' => 'ASC']),
+            $read->where($criteria)->rows(['id'], ['category.parent.name' => 'DESC', 'id' => 'ASC']),
             'id',
         ));
 
         $locked = $this->connection->transactional(
             fn(): array => $read->with(['category'])->forUpdate()
-                ->findBy($criteria, ['category.name' => 'ASC', 'id' => 'ASC']),
+                ->where($criteria)->all(['category.name' => 'ASC', 'id' => 'ASC']),
         );
         self::assertSame([6, 1, 2], self::ids($locked));
         self::assertSame('Alpha UK', $locked[0]->relation('category')->value('name'));
     }
 
-    public function testOrderPathsSeeSoftDeletedTargetsTheReadLoads(): void
+    public function testLoadingDeletedCategoriesPreservesTheOrderOfRootRows(): void
     {
         $this->insertRows('repo_rel_categories', [
             'id' => Types::INTEGER, 'parent_id' => Types::INTEGER, 'deleted_at' => Types::STRING,
@@ -151,46 +151,45 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         $criteria = ['id IN' => [1, 3, 6]];
         $order = ['category.name' => 'ASC', 'id' => 'ASC'];
 
-        // Item 3 belongs to the deleted category 20, "Hidden category" in English.
-        $all = $read->with([new Load('category', visibility: Visibility::All)])->findBy($criteria, $order);
-        self::assertSame([1, 3, 6], self::ids($all));
-        self::assertSame(20, $all[1]->relation('category')->value('id'));
-        // Without that load the category is missing, and NULL sorts first or last by platform.
-        self::assertNotSame([1, 3, 6], self::ids($read->with(['category'])->findBy($criteria, $order)));
-        self::assertNotSame([1, 3, 6], self::ids($read->findBy($criteria, $order)));
+        // Item 3 sorts as NULL on each platform, even when its deleted category is loaded.
+        $read = $read->where($criteria);
+        $ids = self::ids($read->all($order));
+        $all = $read->with([new Load('category', visibility: Visibility::All)])->all($order);
+        self::assertSame($ids, self::ids($all));
+        self::assertSame($ids, self::ids($read->with(['category'])->all($order)));
+        self::assertSame(20, $all[array_search(3, $ids, true)]->relation('category')->value('id'));
     }
 
-    public function testCriteriaPathsFilterByActiveBelongsToTargetsInTheLocaleOfTheRead(): void
+    public function testRelatedFiltersSeeActiveTargetsInTheLocaleOfTheRead(): void
     {
         $read = $this->items->withLocale('uk', 'en');
+        $category = Filter::related('category', ['name LIKE' => 'Category%']);
+        self::assertSame([1, 2], self::ids($read->where($category)->all(['id' => 'ASC'])));
+        // Parent 100 falls back to English. Item 3 belongs to a deleted category under the same parent.
+        $parent = Filter::related('category.parent', ['name' => 'Parent EN']);
+        self::assertSame([1, 2], self::ids($read->where($parent)->all(['id' => 'ASC'])));
+        self::assertFalse($read->where(Filter::related('category', ['name' => 'Hidden category']))->exists());
 
-        self::assertSame([1, 2], self::ids($read->findBy(['category.name LIKE' => 'Category%'], ['id' => 'ASC'])));
-        // Parent 100 has no Ukrainian name and falls back to English. Item 3 belongs to the
-        // deleted category 20 under the same parent, which a path does not see.
-        self::assertSame([1, 2], self::ids($read->findBy(['category.parent.name' => 'Parent EN'], ['id' => 'ASC'])));
-        self::assertSame([], self::ids($read->findBy(['category.name' => 'Hidden category'])));
-
-        $page = $read->page(
+        $page = $read->where($parent)->where(Filter::not(['sku' => 'SKU-2']))->page(
             new PageRequest(1, 1, ['id' => 'ASC']),
-            ['category.parent.name' => 'Parent EN', 'q' => Filter::not(['sku' => 'SKU-2'])],
         );
         self::assertSame([1], self::ids($page->items));
         self::assertSame(1, $page->total);
 
-        // The criteria of a load take paths and Filter values from the relation's target
-        $load = static fn (array $criteria): ?object => $read->with([new Load('category', criteria: $criteria)])
+        $load = static fn (Filter $filter): ?object => $read->with([new Load('category', $filter)])
             ->findOrFail(1)->relation('category');
-        self::assertSame(10, $load(['parent.name' => 'Parent EN', 'q' => Filter::not(['id' => 99])])?->value('id'));
-        self::assertNull($load(['parent.name' => 'Nobody']));
+        $filter = Filter::all(Filter::related('parent', ['name' => 'Parent EN']), Filter::not(['id' => 99]));
+        self::assertSame(10, $load($filter)?->value('id'));
+        self::assertNull($load(Filter::related('parent', ['name' => 'Nobody'])));
     }
 
     public function testFindOrFailAnswersIdsNoVisibleRowHasOnTheServer(): void
     {
-        self::assertSame(1, $this->items->read()->findOrFail('1')->value('id'));
+        self::assertSame(1, $this->items->findOrFail('1')->value('id'));
 
         // Item 5 is deleted
         $this->expectExceptionObject(new RecordNotFoundException('repo_rel_items', 5));
-        $this->items->read()->findOrFail(5);
+        $this->items->findOrFail(5);
     }
 
     public function testLockingReadLocksTheRowsOfItsTableAndNotItsRelationLoads(): void
@@ -211,7 +210,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         $this->connection->beginTransaction();
         try {
             $items = $this->items->withLocale('uk', 'en')->with(['profile'])->forUpdate()
-                ->findBy(['id' => 1], ['category.name' => 'ASC']);
+                ->where(['id' => 1])->all(['category.name' => 'ASC']);
             self::assertSame('One', $items[0]->relation('profile')->value('label'));
             self::assertTrue(self::isLocked($other, $probes['item']));
             // MariaDB has no FOR UPDATE OF, so its lock also covers the rows the statement joins.
@@ -227,28 +226,28 @@ final class RelationsDatabaseTest extends DatabaseTestCase
 
     public function testRelatedSameRowGroupingCountAndPagination(): void
     {
-        self::assertSame([], $this->items->read()->rows(['id'], Filter::related('notes', [
+        self::assertSame([], $this->items->where(Filter::related('notes', [
             'body' => 'zeta', 'enabled' => true,
-        ])));
-        self::assertSame([['id' => 1]], $this->items->read()->rows(['id'], Filter::all(
+        ]))->rows(['id']));
+        self::assertSame([['id' => 1]], $this->items->where(Filter::all(
             Filter::related('notes', ['body' => 'zeta']),
             Filter::related('notes', ['enabled' => true]),
-        )));
-        self::assertSame([['id' => 4]], $this->items->read()->rows(['id'], Filter::not(
+        ))->rows(['id']));
+        self::assertSame([['id' => 4]], $this->items->where(Filter::not(
             Filter::related('notes', ['enabled' => true]),
-        )));
+        ))->rows(['id']));
         $criteria = Filter::all(
             Filter::any(['id' => 4], Filter::related('tags', ['enabled' => true])),
             Filter::not(['sku' => 'missing']),
         );
         $query = $this->items->with(['category', 'tags']);
         $this->log->reset();
-        self::assertSame(3, $query->count($criteria));
-        self::assertTrue($query->exists($criteria));
+        self::assertSame(3, $query->where($criteria)->count());
+        self::assertTrue($query->where($criteria)->exists());
         self::assertCount(2, $this->log->selects());
-        self::assertSame([2], self::ids($query->findBy($criteria, ['id' => 'ASC'], 1, 1)));
-        self::assertSame([4], self::ids($query->findBy($criteria, ['id' => 'ASC'], 1, 2)));
-        self::assertSame([], $query->findBy($criteria, ['id' => 'ASC'], 1, 3));
+        self::assertSame([2], self::ids($query->where($criteria)->all(['id' => 'ASC'], 1, 1)));
+        self::assertSame([4], self::ids($query->where($criteria)->all(['id' => 'ASC'], 1, 2)));
+        self::assertSame([], $query->where($criteria)->all(['id' => 'ASC'], 1, 3));
     }
 
     public function testAllRelatedKindsRespectIndependentVisibilityAndLoadingScope(): void
@@ -260,27 +259,24 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             Filter::related('tags', ['enabled' => true]),
         ];
         foreach ($filters as $criteria) {
-            self::assertSame([['id' => 1], ['id' => 2]], $this->items->read()->rows(
-                ['id'],
-                $criteria,
-                ['id' => 'ASC'],
+            self::assertSame([['id' => 1], ['id' => 2]], $this->items->where($criteria)->rows(
+                ['id'], ['id' => 'ASC'],
             ));
         }
-        self::assertSame([], $this->items->read()->rows(['id'], Filter::related('tags', Filter::any(
+        self::assertSame([], $this->items->where(Filter::related('tags', Filter::any(
             ['slug' => 'absent'],
             ['deleted_at !=' => null],
-        ))));
-        self::assertSame([['id' => 1]], $this->items->read()->rows(['id'], Filter::related(
+        )))->rows(['id']));
+        self::assertSame([['id' => 1]], $this->items->where(Filter::related(
             'tags',
             visibility: Visibility::Deleted,
-        )));
-        self::assertSame([['id' => 5]], $this->items->read()->withVisibility(Visibility::Deleted)->rows(
-            ['id'],
-            Filter::related('tags', ['slug' => 'first']),
-        ));
-        $items = $this->items->with([new Load('tags', orderBy: ['id' => 'ASC'])])->findBy(
-            Filter::related('tags', ['slug' => 'first']),
-        );
+        ))->rows(['id']));
+        $deleted = $this->items->withVisibility(Visibility::Deleted);
+        self::assertSame([['id' => 5]], $deleted->where(Filter::related('tags', ['slug' => 'first']))->rows(['id']));
+        $items = $this->items
+            ->with([new Load('tags', orderBy: ['id' => 'ASC'])])
+            ->where(Filter::related('tags', ['slug' => 'first']))
+            ->all();
         self::assertSame([1], self::ids($items));
         self::assertSame([101, 102, 103], self::ids($items[0]->relation('tags')));
         $hidden = $this->items->with([new Load('tags', visibility: Visibility::Deleted)])->find(1);
@@ -299,8 +295,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         $this->insertRows('repo_rel_notes', $this->noteTypes(), $notes);
         $this->log->reset();
 
-        $models = $this->items->with([new Load('notes', criteria: ['enabled' => true])])->findBy(
-            ['id >=' => 1000],
+        $models = $this->items->with([new Load('notes', criteria: ['enabled' => true])])->where(['id >=' => 1000])->all(
             ['id' => 'ASC'],
         );
 
@@ -426,7 +421,8 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             $this->items->links('tags')->attach(2, [101, 103]);
             self::assertFalse($refuses, 'Expected a serialization failure.');
             self::assertSame([101, 102, 103], $this->linkedIds(2));
-        } catch (DriverException $exception) {
+        } catch (DatabaseException $error) {
+            $exception = $error->getPrevious();
             // The whole attach() rolls back, and the transaction has to start over.
             self::assertTrue($refuses, $exception->getMessage());
             self::assertTrue($postgres ? $exception instanceof DeadlockException : $exception->getCode() === 1020);
@@ -449,7 +445,8 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         try {
             $this->items->links('tags')->sync(1, [...range(1000, 1450), 999999]);
             self::fail('The missing target must fail the second INSERT batch.');
-        } catch (ForeignKeyConstraintViolationException) {
+        } catch (DatabaseException $error) {
+            self::assertInstanceOf(ForeignKeyConstraintViolationException::class, $error->getPrevious());
             $inserts = array_values(array_filter(
                 $this->log->queries,
                 static fn(array $query): bool => str_starts_with($query['sql'], 'INSERT INTO '),
@@ -462,16 +459,16 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         self::assertTrue($this->connection->isTransactionActive());
         self::assertSame(1, $this->connection->getTransactionNestingLevel());
         self::assertSame([101, 102, 103, 104], $this->linkedIds(1));
-        self::assertSame('outer survives', $this->items->read()->find(1)->value('sku'));
+        self::assertSame('outer survives', $this->items->find(1)->value('sku'));
         $this->connection->commit();
-        self::assertSame('outer survives', $this->items->read()->find(1)->value('sku'));
+        self::assertSame('outer survives', $this->items->find(1)->value('sku'));
         self::assertSame([101, 102, 103, 104], $this->linkedIds(1));
     }
 
     public function testStringKeysPreserveNumericStringsAndUseDatabaseCaseRules(): void
     {
         $owners = $this->keyRepositories('string', Types::STRING);
-        $mysql = $this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform;
+        $mysql = $this->isMySQL();
         $ownerArgument = $mysql ? 'owner-a' : 'Owner-A';
         $targetArgument = $mysql ? 'tag-x' : 'Tag-X';
         $this->insertRows('repo_rel_string_owners', ['id' => Types::STRING], [['Owner-A']]);
@@ -497,9 +494,8 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         self::assertSame(['01', 'Tag-X'], self::ids($owners->with([
             new Load('targets', orderBy: ['id' => 'ASC']),
         ])->find($ownerArgument)->relation('targets')));
-        self::assertSame([['id' => 'Owner-A']], $owners->read()->rows(
+        self::assertSame([['id' => 'Owner-A']], $owners->where(Filter::related('targets', ['id' => $targetArgument]))->rows(
             ['id'],
-            Filter::related('targets', ['id' => $targetArgument]),
         ));
     }
 
@@ -544,7 +540,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             primaryKey: null,
             relations: ['shelf' => new BelongsTo(static fn(): Mapping => $shelfMapping, 'shelf_id', self::assign('shelf'))],
         );
-        $stockRepository = new Repository($this->connection, $stockMapping);
+        $stockRepository = new Repository($this->db, $stockMapping);
         self::assertSame(3, $stockRepository->insertMany([
             ['item_id' => 1, 'currency_code' => 'EUR', 'shelf_id' => 1, 'quantity' => 5],
             ['item_id' => 1, 'currency_code' => 'UAH', 'shelf_id' => 2, 'quantity' => 2],
@@ -552,7 +548,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         ]));
         self::assertSame(1, $stockRepository->updateBy(['item_id' => 1, 'currency_code' => 'UAH'], ['quantity' => 9]));
 
-        $loaded = $stockRepository->with(['shelf'])->findBy(orderBy: ['item_id' => 'ASC', 'currency_code' => 'ASC']);
+        $loaded = $stockRepository->with(['shelf'])->all(orderBy: ['item_id' => 'ASC', 'currency_code' => 'ASC']);
         self::assertSame(
             [[1, 'EUR', 'North'], [1, 'UAH', 'South'], [2, 'EUR', 'North']],
             array_map(static fn(object $stock): array => [
@@ -562,7 +558,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             ], $loaded),
         );
 
-        $currencyRepository = new Repository($this->connection, new Mapping(
+        $currencyRepository = new Repository($this->db, new Mapping(
             'repo_rel_currencies',
             ['code' => Types::STRING],
             self::model(...),
@@ -576,7 +572,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             )],
         ));
         $byCurrency = [];
-        foreach ($currencyRepository->with(['stocks'])->findBy(orderBy: ['code' => 'ASC']) as $currency) {
+        foreach ($currencyRepository->with(['stocks'])->all(orderBy: ['code' => 'ASC']) as $currency) {
             $byCurrency[$currency->value('code')] = array_map(
                 static fn(object $stock): array => [$stock->value('item_id'), $stock->value('quantity')],
                 $currency->relation('stocks'),
@@ -585,7 +581,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         self::assertSame(['EUR' => [[1, 5], [2, 7]], 'UAH' => [[1, 9]]], $byCurrency);
 
         self::assertSame(1, $stockRepository->deleteBy(['item_id' => 2]));
-        self::assertSame(2, $stockRepository->read()->count());
+        self::assertSame(2, $stockRepository->count());
     }
 
     public function testGuidUnionCanonicalizationBatchesAndDeduplicatesUppercaseIds(): void
@@ -621,15 +617,14 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         $links->sync(strtoupper($owner), [strtoupper($ids[449]), strtoupper($ids[450])]);
         $links->detach(strtoupper($owner), [strtoupper($ids[449])]);
         self::assertSame([$ids[450]], self::ids($owners->with(['targets'])->find($owner)->relation('targets')));
-        self::assertSame([['id' => $owner]], $owners->read()->rows(
+        self::assertSame([['id' => $owner]], $owners->where(Filter::related('targets', ['id' => strtoupper($ids[450])]))->rows(
             ['id'],
-            Filter::related('targets', ['id' => strtoupper($ids[450])]),
         ));
     }
 
     public function testDefaultParameterLimitIsTheServerMaximum(): void
     {
-        $items = new Repository($this->connection, new Mapping(
+        $items = new Repository($this->db, new Mapping(
             'repo_rel_items',
             ['id' => Types::INTEGER],
             self::model(...),
@@ -637,17 +632,15 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         ));
         $this->log->reset();
 
-        self::assertSame([['id' => 1], ['id' => 2]], $items->read()->rows(
-            ['id'],
-            ['id IN' => range(1, 65535)],
-            ['id' => 'ASC'],
+        self::assertSame([['id' => 1], ['id' => 2]], $items->where(['id IN' => range(1, 65535)])->rows(
+            ['id'], ['id' => 'ASC'],
             2,
         ));
         self::assertCount(65535, $this->log->selects()[0]['params']);
 
         $this->log->reset();
         try {
-            $items->read()->rows(['id'], ['id IN' => range(1, 65536)]);
+            $items->where(['id IN' => range(1, 65536)])->rows(['id']);
             self::fail('The default budget must stop at the server maximum.');
         } catch (\InvalidArgumentException) {
             self::assertSame([], $this->log->queries);
@@ -775,16 +768,16 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             self::model(...),
             generatedId: false,
             softDeleteColumn: 'deleted_at',
-            translations: new Translations('repo_rel_tag_translations', 'tag_id', ['name' => Types::STRING], 'en'),
+            translations: new Translations('repo_rel_tag_translations', 'tag_id', ['name'], 'en'),
         );
         // A small explicit budget exercises statement splitting with modest fixtures.
-        $this->items = new Repository($this->connection, new Mapping(
+        $this->items = new Repository(Database::fromDbal($this->connection, parameterLimit: 900), new Mapping(
             'repo_rel_items',
             array_replace($this->itemTypes(), ['deleted_at' => Types::DATETIME_IMMUTABLE]),
             self::model(...),
             generatedId: false,
             softDeleteColumn: 'deleted_at',
-            translations: new Translations('repo_rel_item_translations', 'item_id', ['name' => Types::STRING], 'en'),
+            translations: new Translations('repo_rel_item_translations', 'item_id', ['name'], 'en'),
             relations: [
                 'category' => new BelongsTo(
                     fn(): Mapping => $this->categories,
@@ -801,7 +794,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
                     self::assign('tags'),
                 ),
             ],
-        ), parameterLimit: 900);
+        ));
     }
 
     private function categoryMapping(array $relations = [], string $defaultLocale = 'en'): Mapping
@@ -815,7 +808,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             translations: new Translations(
                 'repo_rel_category_translations',
                 'category_id',
-                ['name' => Types::STRING],
+                ['name'],
                 $defaultLocale,
             ),
             relations: $relations,
@@ -841,7 +834,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
         $pivot->setPrimaryKey(['owner_id', 'target_id']);
         $pivot->addForeignKeyConstraint($names['owners'], ['owner_id'], ['id']);
         $pivot->addForeignKeyConstraint($names['targets'], ['target_id'], ['id']);
-        if ($this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+        if ($this->isMySQL()) {
             foreach ($schema->getTables() as $table) {
                 $table->addOption('charset', 'utf8mb4');
                 $table->addOption('collation', 'utf8mb4_unicode_ci');
@@ -854,7 +847,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
             self::model(...),
             generatedId: false,
         );
-        return new Repository($this->connection, new Mapping(
+        return new Repository(Database::fromDbal($this->connection, parameterLimit: 900), new Mapping(
             $names['owners'],
             ['id' => $type],
             self::model(...),
@@ -866,7 +859,7 @@ final class RelationsDatabaseTest extends DatabaseTestCase
                 'target_id',
                 self::assign('targets'),
             )],
-        ), parameterLimit: 900);
+        ));
     }
 
     /** @param array<string, string> $columns @param list<list<mixed>> $rows */

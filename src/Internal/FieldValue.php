@@ -15,10 +15,10 @@ use Stringable;
  * '1abc' matches or stores 1, and MySQL reads a boolean 'false' as TRUE. Only the form is
  * checked: the column's range, precision and scale stay database constraints, so SQLite, which
  * keeps decimals as REAL, still stores a 309-digit decimal as infinity. Types without a rule go
- * to DBAL unchanged: it rejects mistyped dates, intervals and bcmath numbers itself, while JSON,
- * binary and custom types take their values as they are.
+ * to DBAL unchanged: it rejects mistyped dates, intervals and bcmath numbers itself, while JSON
+ * and custom types take their values as they are.
  *
- * A backed enum stands for its backing value where the type has a rule, so a case is bound as the
+ * Binary inputs require bytes directly. Other scalar rules bind a backed enum as the
  * integer or string a model built by Mapping::of() reads it from. A type without a rule keeps the
  * case itself: a custom type may be the one that converts it.
  *
@@ -32,27 +32,32 @@ final class FieldValue
         return preg_match('/\A(?:0|-?[1-9][0-9]*)\z/', $value) === 1;
     }
 
+    /** A stream would be exhausted after the first binding of a repeated parameter. */
+    public static function assertBinary(string $field, string $type, mixed $value): void
+    {
+        if (($type === Types::BINARY || $type === Types::BLOB) && !is_string($value)) {
+            throw new InvalidArgumentException(sprintf('Field "%s" requires a byte string.', $field));
+        }
+    }
+
     /**
      * The value to bind for the field: the backing value of a backed enum where the type has a rule,
-     * and the value itself otherwise, checked by assert().
+     * and the value itself otherwise.
      */
     public static function accept(string $field, string $type, mixed $value): mixed
     {
-        if ($value instanceof BackedEnum && self::rule($type, $value->value) !== null) {
-            $value = $value->value;
+        self::assertBinary($field, $type, $value);
+        $scalar = $value instanceof BackedEnum ? $value->value : $value;
+        $rule = self::rule($type, $scalar);
+        if ($rule === null) {
+            return $value;
         }
-        self::assert($field, $type, $value);
-
-        return $value;
-    }
-
-    public static function assert(string $field, string $type, mixed $value): void
-    {
-        [$valid, $expected] = self::rule($type, $value) ?? [true, ''];
-
+        [$valid, $expected] = $rule;
         if (!$valid) {
             throw new InvalidArgumentException(sprintf('Field "%s" requires %s.', $field, $expected));
         }
+
+        return $scalar;
     }
 
     /**

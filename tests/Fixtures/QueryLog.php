@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Fixtures;
 
 use Closure;
+use Doctrine\DBAL\Configuration;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\DriverManager;
+use Doctrine\DBAL\Logging\Middleware;
 use Psr\Log\AbstractLogger;
 use Stringable;
 
@@ -20,6 +24,14 @@ final class QueryLog extends AbstractLogger
      * @var (Closure(string): void)|null
      */
     public ?Closure $beforeStatement = null;
+
+    public function sqlite(): Connection
+    {
+        return DriverManager::getConnection(
+            ['driver' => 'pdo_sqlite', 'memory' => true],
+            (new Configuration())->setMiddlewares([new Middleware($this)]),
+        );
+    }
 
     public function log($level, string|Stringable $message, array $context = []): void
     {

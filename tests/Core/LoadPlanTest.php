@@ -45,15 +45,13 @@ final class LoadPlanTest extends TestCase
         yield [true];
     }
 
-    public function testIdenticalExplicitFiltersCanBeRepeated(): void
+    public function testDuplicateLoadReportsTheFullPathEvenForIdenticalSettings(): void
     {
-        $plan = LoadPlan::from([
-            new Load('tags', Filter::all(['active' => true], ['name !=' => null]), ['id' => 'asc']),
-            new Load('tags', Filter::all(['active' => true], ['name !=' => null]), ['id' => 'ASC']),
-        ]);
+        $load = new Load('category.parent', Filter::all(['enabled' => true]));
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('category.parent');
 
-        self::assertCount(1, $plan->nodes);
-        self::assertSame(['id' => 'ASC'], $plan->nodes['tags']->load->orderBy);
+        LoadPlan::from([$load, 'category', $load]);
     }
 
     public function testConflictingExplicitSettingsAreRejected(): void
@@ -63,36 +61,6 @@ final class LoadPlanTest extends TestCase
         LoadPlan::from([
             new Load('category.parent', visibility: Visibility::All),
             new Load('category.parent', visibility: Visibility::Active),
-        ]);
-    }
-
-    public function testNullAndEmptyStringCriteriaAreDifferentSettings(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-
-        LoadPlan::from([
-            new Load('tags', ['name' => null]),
-            new Load('tags', ['name' => '']),
-        ]);
-    }
-
-    public function testEquivalentRelatedFiltersCanBeRepeated(): void
-    {
-        $plan = LoadPlan::from([
-            new Load('tags', Filter::related('owner', ['name' => null], Visibility::All)),
-            new Load('tags', Filter::related('owner', ['name' => null], Visibility::All)),
-        ]);
-
-        self::assertCount(1, $plan->nodes);
-    }
-
-    public function testRelatedFilterVisibilityIsPartOfExplicitSettings(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-
-        LoadPlan::from([
-            new Load('tags', Filter::related('owner', [], Visibility::All)),
-            new Load('tags', Filter::related('owner')),
         ]);
     }
 

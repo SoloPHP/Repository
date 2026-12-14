@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Tests\Core;
 
-use Doctrine\DBAL\Types\StringType;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -19,17 +18,19 @@ final class TranslationsMappingTest extends TestCase
 {
     public function testTranslationsPreserveConfiguredNamesAndLocale(): void
     {
+        $name = 'name';
         $translations = new Translations(
             table: 'product_translations',
             foreignKey: 'product_id',
-            columns: ['name' => Types::STRING, 'description' => Types::TEXT],
+            columns: [&$name, 'description'],
             defaultLocale: ' en ',
             localeColumn: 'language',
         );
 
+        $name = 'changed';
         self::assertSame('product_translations', $translations->table);
         self::assertSame('product_id', $translations->foreignKey);
-        self::assertSame(['name' => Types::STRING, 'description' => Types::TEXT], $translations->columns);
+        self::assertSame(['name', 'description'], $translations->columns);
         self::assertSame(' en ', $translations->defaultLocale);
         self::assertSame('language', $translations->localeColumn);
     }
@@ -42,7 +43,7 @@ final class TranslationsMappingTest extends TestCase
         new Translations(...array_replace([
             'table' => 'product_translations',
             'foreignKey' => 'product_id',
-            'columns' => ['name' => Types::STRING],
+            'columns' => ['name'],
             'defaultLocale' => 'en',
         ], $configuration));
     }
@@ -57,20 +58,14 @@ final class TranslationsMappingTest extends TestCase
         yield 'same key and locale column' => [['foreignKey' => 'locale']];
         yield 'empty columns' => [['columns' => []]];
         yield 'column that is not a name' => [['columns' => [5]]];
-        yield 'column named twice' => [['columns' => ['name', 'name' => Types::TEXT]]];
-        yield 'invalid translated column' => [['columns' => ['name.title' => Types::STRING]]];
-        yield 'foreign key as translated column' => [['columns' => ['product_id' => Types::STRING]]];
-        yield 'locale as translated column' => [['columns' => ['locale' => Types::STRING]]];
-        yield 'custom locale as translated column' => [[
-            'localeColumn' => 'language',
-            'columns' => ['language' => Types::TEXT],
-        ]];
-        yield 'integer translation' => [['columns' => ['name' => Types::INTEGER]]];
-        yield 'JSON translation' => [['columns' => ['name' => Types::JSON]]];
-        yield 'ASCII translation' => [['columns' => ['name' => Types::ASCII_STRING]]];
-        yield 'unknown type' => [['columns' => ['name' => 'repo_unknown_translation_type']]];
-        yield 'type instance' => [['columns' => ['name' => new StringType()]]];
-        yield 'null type' => [['columns' => ['name' => null]]];
+        yield 'column named twice' => [['columns' => ['name', 'name']]];
+        yield 'invalid translated column' => [['columns' => ['name.title']]];
+        yield 'foreign key as translated column' => [['columns' => ['product_id']]];
+        yield 'locale as translated column' => [['columns' => ['locale']]];
+        yield 'custom locale as translated column' => [['localeColumn' => 'language', 'columns' => ['language']]];
+        yield 'typed map' => [['columns' => ['name' => Types::STRING]]];
+        yield 'mixed' => [['columns' => ['name', 'description' => Types::TEXT]]];
+        yield 'non-list keys' => [['columns' => [1 => 'name']]];
         yield 'empty default locale' => [['defaultLocale' => '']];
         yield 'blank default locale' => [['defaultLocale' => " \t\n"]];
     }
@@ -80,12 +75,12 @@ final class TranslationsMappingTest extends TestCase
         $mapping = $this->mapping();
 
         self::assertSame(Types::INTEGER, $mapping->fieldType('id'));
-        self::assertSame(Types::STRING, $mapping->fieldType('name'));
+        self::assertSame(Types::TEXT, $mapping->fieldType('name'));
         self::assertSame(Types::TEXT, $mapping->fieldType('description'));
         self::assertSame([
             'id' => Types::INTEGER,
             'sku' => Types::STRING,
-            'name' => Types::STRING,
+            'name' => Types::TEXT,
             'description' => Types::TEXT,
         ], $mapping->readColumns());
         self::assertSame(['id' => Types::INTEGER, 'sku' => Types::STRING], $mapping->columns);
@@ -128,7 +123,7 @@ final class TranslationsMappingTest extends TestCase
             table: 'products',
             columns: ['id' => Types::INTEGER, 'name' => Types::STRING],
             hydrate: static fn (array $row): object => (object) $row,
-            translations: new Translations('product_translations', 'product_id', ['name' => Types::TEXT], 'en'),
+            translations: new Translations('product_translations', 'product_id', ['name'], 'en'),
         );
     }
 
@@ -221,7 +216,7 @@ final class TranslationsMappingTest extends TestCase
             translations: new Translations(
                 table: 'product_translations',
                 foreignKey: 'product_id',
-                columns: ['name' => Types::STRING, 'description' => Types::TEXT],
+                columns: ['name', 'description'],
                 defaultLocale: 'en',
             ),
         );

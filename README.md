@@ -4,7 +4,9 @@
 [![PHP Version](https://img.shields.io/badge/PHP-8.3%2B-8892BF.svg)](https://php.net/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Typed PHP repositories on Doctrine DBAL. Map a table to your own objects, read through reusable queries, write explicitly, and get translations with one fallback rule and relations loaded in batches.
+Typed PHP repositories for SQLite, MySQL, MariaDB and PostgreSQL. Map a table to your own objects, read through reusable queries, write explicitly, and get translations with one fallback rule and relations loaded in batches.
+
+[Upgrading from 1.x to 2.0](https://solophp.github.io/Repository/guide/upgrade)
 
 ## Installation
 
@@ -12,13 +14,13 @@ Typed PHP repositories on Doctrine DBAL. Map a table to your own objects, read t
 composer require solophp/repository
 ```
 
-Requires PHP 8.3+, Doctrine DBAL ^4.6 and the PDO driver of your database. Tested on MySQL 8.4, MariaDB 12.3, PostgreSQL 17 and SQLite.
+Requires PHP 8.3+ and the matching PDO driver. Composer installs Doctrine DBAL ^4.6 internally. Tested on MySQL 8.4, MariaDB 12.3, PostgreSQL 17 and SQLite.
 
 ## Example
 
 ```php
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Types\Types;
+use Solo\Repository\Database;
+use Solo\Repository\Type;
 use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
 use Solo\Repository\Repository;
@@ -30,32 +32,36 @@ final readonly class Product
     }
 }
 
-$db = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
-$db->executeStatement('CREATE TABLE products (
+$db = Database::connect(['driver' => 'sqlite', 'memory' => true]);
+$db->execute('CREATE TABLE products (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sku TEXT NOT NULL UNIQUE,
     price DECIMAL(10, 2) NOT NULL
 )');
 
 // The constructor gives the columns and builds the model; only the decimal is named.
-$products = new Repository($db, Mapping::of(Product::class, table: 'products', types: ['price' => Types::DECIMAL]));
+$products = new Repository($db, Mapping::of(Product::class, table: 'products', types: ['price' => Type::Decimal]));
 
-$id = $products->insertGetId(['sku' => 'CHAIR', 'price' => '49.90']);
-$products->update($id, ['price' => '59.90']);
+$chair = $products->insertAndFetch(['sku' => 'CHAIR', 'price' => '49.90']);
+$chair = $products->updateAndFetch($chair->id, ['price' => '59.90']);
 
-$product = $products->find($id); // Product|null
-$cheapest = $products->findBy(['price <' => '100.00'], ['price' => 'ASC'], limit: 10);
-$page = $products->page(new PageRequest(1, 20, ['price' => 'ASC']), ['price >=' => '50.00']);
-// $page->items, and $page->total of every matching product
+$budget = $products->where(['price <' => '100.00']);
+$cheapest = $budget->first(orderBy: ['price' => 'ASC']);
+$skus = $budget->pairs('id', 'sku', orderBy: ['sku' => 'ASC']);
+$page = $budget->page(new PageRequest(1, 20, ['price' => 'ASC']));
 ```
+
+Every read works directly on `Repository`. Each `where()` adds a condition and returns
+a reusable `ReadQuery` without writes. `insertAndFetch()` and `updateAndFetch()` return the
+stored model in a transaction. Use `insertAndGetId()` for an ID or `update()` for the
+affected count.
 
 `Mapping::of()` reads each constructor parameter as the column of its name, typed by its PHP type (`int`, `string`, `bool`, `float`, `array` as JSON, dates and backed enums), and builds the model from values already converted by DBAL. Only a column whose type the default misreads, such as a date, decimal or binary one, is named in `types`. A model built another way gets a hand-written mapping: `new Mapping(table: 'products', columns: [...], hydrate: Product::fromRow(...))`. The columns of the mapping are the only fields a read or a write accepts.
 
-For an operation spanning repositories on the same connection, inject a
-`Solo\Repository\TransactionManager` constructed with that connection and call
-`run()`. Services choose the operation's boundary without receiving SQL access;
-DBAL handles commit, rollback and nested savepoints. See
-[Transactions and DBAL](https://solophp.github.io/Repository/guide/api#transactions-and-the-dbal-escape-hatch).
+Use `$db->transaction($operation)` to combine repository calls with parameterized SQL.
+Services that only need transaction control can accept `$db` through the `TransactionManager` interface.
+To share an existing DBAL connection, wrap it once with `Database::fromDbal($connection)`.
+See [Transactions and DBAL](https://solophp.github.io/Repository/guide/api#transactions-and-the-dbal-escape-hatch).
 
 ## Documentation
 

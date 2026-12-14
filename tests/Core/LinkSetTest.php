@@ -5,68 +5,49 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use Closure;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
-use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
-use Psr\Log\AbstractLogger;
+use Solo\Repository\Database;
+use Solo\Repository\DatabaseException;
 use Solo\Repository\LinkSet;
 use Solo\Repository\Mapping;
 use Solo\Repository\Relations\BelongsToMany;
 use Solo\Repository\Relations\HasMany;
 use Solo\Repository\Repository;
 use Solo\Repository\Tests\Fixtures\RecordsStatements;
-use Stringable;
 
-final class LinkSetTest extends TestCase
+final class LinkSetTest extends SqliteTestCase
 {
     use RecordsStatements;
 
-    private Connection $db;
     private Mapping $mapping;
     private Mapping $tags;
-    private AbstractLogger $log;
 
     protected function setUp(): void
     {
-        $this->log = new class extends AbstractLogger {
-            public array $queries = [];
-
-            public function log($level, string|Stringable $message, array $context = []): void
-            {
-                if (isset($context['sql'])) {
-                    $this->queries[] = $context;
-                }
-            }
-        };
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->db = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
-        $this->db->executeStatement('PRAGMA foreign_keys = ON');
-        $this->db->executeStatement('CREATE TABLE products (id INTEGER PRIMARY KEY, deleted_at DATETIME)');
-        $this->db->executeStatement('CREATE TABLE tags (id INTEGER PRIMARY KEY, deleted_at DATETIME)');
-        $this->db->executeStatement('CREATE TABLE product_tag (
+        parent::setUp();
+        $this->connection->executeStatement('PRAGMA foreign_keys = ON');
+        $this->connection->executeStatement('CREATE TABLE products (id INTEGER PRIMARY KEY, deleted_at DATETIME)');
+        $this->connection->executeStatement('CREATE TABLE tags (id INTEGER PRIMARY KEY, deleted_at DATETIME)');
+        $this->connection->executeStatement('CREATE TABLE product_tag (
             product_id INTEGER NOT NULL REFERENCES products(id),
             tag_id INTEGER NOT NULL REFERENCES tags(id),
             PRIMARY KEY (product_id, tag_id)
         )');
-        $this->db->executeStatement("INSERT INTO products VALUES (1, NULL), (2, '2026-01-01 00:00:00')");
-        $this->db->executeStatement('INSERT INTO tags (id) VALUES ' . implode(', ', array_map(
+        $this->connection->executeStatement("INSERT INTO products VALUES (1, NULL), (2, '2026-01-01 00:00:00')");
+        $this->connection->executeStatement('INSERT INTO tags (id) VALUES ' . implode(', ', array_map(
             static fn (int $id): string => "($id)",
             range(1, 1002),
         )));
-        $this->db->executeStatement("UPDATE tags SET deleted_at = '2026-01-01 00:00:00' WHERE id = 2");
+        $this->connection->executeStatement("UPDATE tags SET deleted_at = '2026-01-01 00:00:00' WHERE id = 2");
         $this->tags = new Mapping(
             'tags',
             ['id' => Types::INTEGER, 'deleted_at' => Types::DATETIME_IMMUTABLE],
@@ -80,12 +61,7 @@ final class LinkSetTest extends TestCase
             softDeleteColumn: 'deleted_at',
             relations: ['tags' => $this->relation('product_tag', 'product_id', 'tag_id')],
         );
-        $this->log->queries = [];
-    }
-
-    protected function tearDown(): void
-    {
-        $this->db->close();
+        $this->log->reset();
     }
 
     public function testAttachAndDetachAreIdempotentAndNormalizeIds(): void
@@ -98,6 +74,35 @@ final class LinkSetTest extends TestCase
         $links->detach(1, [2, '2', 999]);
         $links->detach(1, [2]);
         self::assertSame([1, 3], $this->ids(1));
+    }
+
+    public function testAttachReadsOnlyTheLinksItAdds(): void
+    {
+        $links = $this->links($this->mapping);
+        $links->sync(1, range(1, 50));
+        $this->log->reset();
+
+        $links->attach(1, [50, 51]);
+        self::assertSame([[1, 50, 51], [1, 51]], $this->boundValues());
+        self::assertSame(range(1, 51), $this->ids(1));
+
+        // A sync compares the whole set.
+        $this->log->reset();
+        $links->sync(1, range(1, 51));
+        self::assertSame([[1]], $this->boundValues());
+    }
+
+    public function testAttachOfMoreLinksThanOneStatementHoldsReadsThemAll(): void
+    {
+        $this->links($this->mapping)->attach(1, [1, 2, 9]);
+        $links = (new Repository(Database::fromDbal($this->connection, parameterLimit: 3), $this->mapping))->links('tags');
+
+        foreach ([[[2, 3], [[1, 2, 3], [1, 3]]], [[1, 2, 3, 4], [[1], [1, 4]]]] as [$ids, $bound]) {
+            $this->log->reset();
+            $links->attach(1, $ids);
+            self::assertSame($bound, $this->boundValues());
+        }
+        self::assertSame([1, 2, 3, 4, 9], $this->ids(1));
     }
 
     public function testSyncUsesPhysicalRowsIncludingSoftDeletedOwnersAndTargets(): void
@@ -120,7 +125,7 @@ final class LinkSetTest extends TestCase
         $links->detach(1, []);
 
         self::assertSame([], $this->log->queries);
-        self::assertFalse($this->db->isTransactionActive());
+        self::assertFalse($this->connection->isTransactionActive());
     }
 
     public function testWritesAreChunkedWithinTheParameterBudget(): void
@@ -136,7 +141,7 @@ final class LinkSetTest extends TestCase
             self::assertLessThanOrEqual(900, count($query['params']));
         }
 
-        $this->log->queries = [];
+        $this->log->reset();
         $links->detach(1, range(1, 1001));
         self::assertCount(2, $this->log->queries);
         foreach ($this->log->queries as $query) {
@@ -147,7 +152,7 @@ final class LinkSetTest extends TestCase
 
     public function testPivotWritesRequireRoomForOneLinkRow(): void
     {
-        $links = (new Repository($this->db, $this->mapping, parameterLimit: 1))->links('tags');
+        $links = (new Repository(Database::fromDbal($this->connection, parameterLimit: 1), $this->mapping))->links('tags');
         foreach ([fn () => $links->attach(1, [3]), fn () => $links->detach(1, [3])] as $write) {
             try {
                 $write();
@@ -158,7 +163,7 @@ final class LinkSetTest extends TestCase
         }
 
         self::assertSame([], $this->ids(1));
-        self::assertFalse($this->db->isTransactionActive());
+        self::assertFalse($this->connection->isTransactionActive());
     }
 
     public function testFailedLaterInsertChunkRestoresDeletedAndInsertedLinks(): void
@@ -169,22 +174,24 @@ final class LinkSetTest extends TestCase
         try {
             $links->sync(1, [...range(1, 901), 2000]);
             self::fail('Expected an FK failure in a later insert chunk.');
-        } catch (ForeignKeyConstraintViolationException) {
+        } catch (DatabaseException $error) {
+            self::assertInstanceOf(ForeignKeyConstraintViolationException::class, $error->getPrevious());
             self::assertSame([1002], $this->ids(1));
-            self::assertFalse($this->db->isTransactionActive());
+            self::assertFalse($this->connection->isTransactionActive());
         }
     }
 
     public function testNestedFailureRollsBackOnlyTheLinkSetOperation(): void
     {
         $links = $this->links($this->mapping);
-        $this->db->transactional(function () use ($links): void {
+        $this->connection->transactional(function () use ($links): void {
             $links->attach(2, [1]);
             try {
                 $links->attach(1, [...range(1, 450), 2000]);
                 self::fail('Expected a foreign key failure.');
-            } catch (ForeignKeyConstraintViolationException) {
-                self::assertTrue($this->db->isTransactionActive());
+            } catch (DatabaseException $error) {
+                self::assertInstanceOf(ForeignKeyConstraintViolationException::class, $error->getPrevious());
+                self::assertTrue($this->connection->isTransactionActive());
                 self::assertSame([], $this->ids(1));
                 self::assertSame([1], $this->ids(2));
             }
@@ -195,13 +202,13 @@ final class LinkSetTest extends TestCase
 
     public function testOwnerAndTargetKeyTypesCanDiffer(): void
     {
-        $this->db->executeStatement('CREATE TABLE string_owners (id TEXT PRIMARY KEY)');
-        $this->db->executeStatement('CREATE TABLE string_links (
+        $this->connection->executeStatement('CREATE TABLE string_owners (id TEXT PRIMARY KEY)');
+        $this->connection->executeStatement('CREATE TABLE string_links (
             owner_id TEXT NOT NULL REFERENCES string_owners(id),
             tag_id INTEGER NOT NULL REFERENCES tags(id),
             PRIMARY KEY (owner_id, tag_id)
         )');
-        $this->db->executeStatement("INSERT INTO string_owners VALUES ('owner-a')");
+        $this->connection->executeStatement("INSERT INTO string_owners VALUES ('owner-a')");
         $mapping = new Mapping(
             'string_owners',
             ['id' => Types::STRING],
@@ -211,7 +218,7 @@ final class LinkSetTest extends TestCase
         );
 
         $this->links($mapping)->sync('owner-a', ['1', 2]);
-        self::assertSame([1, 2], array_map('intval', $this->db->fetchFirstColumn('SELECT tag_id FROM string_links')));
+        self::assertSame([1, 2], array_map('intval', $this->connection->fetchFirstColumn('SELECT tag_id FROM string_links')));
     }
 
     public function testCaseInsensitiveKeysUseDatabaseEqualityWithoutRewritingExistingLinks(): void
@@ -243,7 +250,7 @@ final class LinkSetTest extends TestCase
         $links->sync('Owner-A', []);
 
         self::assertSame([], $this->caseRows());
-        self::assertSame([['owner_id' => 'other', 'target_id' => 'tag-c']], $this->db->fetchAllAssociative(
+        self::assertSame([['owner_id' => 'other', 'target_id' => 'tag-c']], $this->connection->fetchAllAssociative(
             'SELECT owner_id, target_id FROM case_links',
         ));
     }
@@ -255,7 +262,8 @@ final class LinkSetTest extends TestCase
         try {
             $links->sync('Owner-A', ['TAG-B', 'missing']);
             self::fail('Missing target must still reach the FK constraint.');
-        } catch (ForeignKeyConstraintViolationException) {
+        } catch (DatabaseException $error) {
+            self::assertInstanceOf(ForeignKeyConstraintViolationException::class, $error->getPrevious());
             self::assertSame([['owner_id' => 'OWNER-A', 'target_id' => 'TAG-A']], $this->caseRows());
         }
     }
@@ -263,8 +271,8 @@ final class LinkSetTest extends TestCase
     public function testBroaderPivotCollationCannotExpandTheOwnerScope(): void
     {
         $links = $this->caseInsensitiveLinks(caseSensitiveOwner: true);
-        $this->db->executeStatement("INSERT INTO case_owners VALUES ('A'), ('a')");
-        $this->db->executeStatement("INSERT INTO case_links VALUES ('A', 'tag-a'), ('a', 'tag-b')");
+        $this->connection->executeStatement("INSERT INTO case_owners VALUES ('A'), ('a')");
+        $this->connection->executeStatement("INSERT INTO case_links VALUES ('A', 'tag-a'), ('a', 'tag-b')");
 
         $links->detach('A', ['TAG-B']);
         self::assertSame([['owner_id' => 'a', 'target_id' => 'tag-b']], $this->caseRows('a'));
@@ -277,8 +285,8 @@ final class LinkSetTest extends TestCase
     public function testBroaderPivotCollationCannotDeleteAnotherCanonicalTarget(): void
     {
         $links = $this->caseInsensitiveLinks(caseSensitiveTarget: true);
-        $this->db->executeStatement("INSERT INTO case_targets (id) VALUES ('A'), ('a')");
-        $this->db->executeStatement("INSERT INTO case_links VALUES ('OWNER-A', 'A'), ('owner-a', 'a')");
+        $this->connection->executeStatement("INSERT INTO case_targets (id) VALUES ('A'), ('a')");
+        $this->connection->executeStatement("INSERT INTO case_links VALUES ('OWNER-A', 'A'), ('owner-a', 'a')");
 
         $links->sync('Owner-A', ['A']);
         self::assertSame([['owner_id' => 'OWNER-A', 'target_id' => 'A']], $this->caseRows());
@@ -291,11 +299,11 @@ final class LinkSetTest extends TestCase
     public function testCanonicalizationChunksLargeStringIdListsBelowCompoundSelectLimit(): void
     {
         $links = $this->caseInsensitiveLinks();
-        $this->db->executeStatement('INSERT INTO case_targets (id) VALUES ' . implode(', ', array_map(
+        $this->connection->executeStatement('INSERT INTO case_targets (id) VALUES ' . implode(', ', array_map(
             static fn (int $id): string => "('tag-$id')",
             range(1, 901),
         )));
-        $this->log->queries = [];
+        $this->log->reset();
 
         $links->attach('Owner-A', array_map(static fn (int $id): string => "TAG-$id", range(1, 901)));
 
@@ -345,7 +353,7 @@ final class LinkSetTest extends TestCase
             static fn (Closure $operation): mixed => $operation($connection),
         );
 
-        (new Repository($connection, $this->mapping))->links('tags')->attach(1, [3, 4]);
+        (new Repository(Database::fromDbal($connection), $this->mapping))->links('tags')->attach(1, [3, 4]);
 
         $inserts = array_values(array_filter(
             $statements->getArrayCopy(),
@@ -405,23 +413,23 @@ final class LinkSetTest extends TestCase
         $targetCollation = $caseSensitiveTarget ? 'BINARY' : 'NOCASE';
         $pivotOwnerCollation = $caseSensitiveOwner ? 'NOCASE' : 'BINARY';
         $pivotTargetCollation = $caseSensitiveTarget ? 'NOCASE' : 'BINARY';
-        $this->db->executeStatement("CREATE TABLE case_owners (id TEXT COLLATE $ownerCollation PRIMARY KEY)");
-        $this->db->executeStatement(
+        $this->connection->executeStatement("CREATE TABLE case_owners (id TEXT COLLATE $ownerCollation PRIMARY KEY)");
+        $this->connection->executeStatement(
             "CREATE TABLE case_targets (id TEXT COLLATE $targetCollation PRIMARY KEY, deleted_at DATETIME)",
         );
-        $this->db->executeStatement("CREATE TABLE case_links (
+        $this->connection->executeStatement("CREATE TABLE case_links (
             owner_id TEXT COLLATE $pivotOwnerCollation NOT NULL REFERENCES case_owners(id),
             target_id TEXT COLLATE $pivotTargetCollation NOT NULL REFERENCES case_targets(id),
             UNIQUE(owner_id, target_id)
         )");
-        $this->db->executeStatement("INSERT INTO case_owners VALUES ('owner-a'), ('other')");
-        $this->db->executeStatement("INSERT INTO case_targets VALUES
+        $this->connection->executeStatement("INSERT INTO case_owners VALUES ('owner-a'), ('other')");
+        $this->connection->executeStatement("INSERT INTO case_targets VALUES
             ('tag-a', NULL), ('tag-b', '2026-01-01 00:00:00'), ('tag-c', NULL)");
-        $this->db->insert('case_links', [
+        $this->connection->insert('case_links', [
             'owner_id' => $caseSensitiveOwner ? 'owner-a' : 'OWNER-A',
             'target_id' => $caseSensitiveTarget ? 'tag-a' : 'TAG-A',
         ]);
-        $this->db->executeStatement("INSERT INTO case_links VALUES ('other', 'tag-c')");
+        $this->connection->executeStatement("INSERT INTO case_links VALUES ('other', 'tag-c')");
         $target = new Mapping(
             'case_targets',
             ['id' => Types::STRING, 'deleted_at' => Types::DATETIME_IMMUTABLE],
@@ -442,28 +450,34 @@ final class LinkSetTest extends TestCase
                 static fn (object $entity, mixed $related): object => $entity,
             )],
         );
-        $this->log->queries = [];
+        $this->log->reset();
 
         return $this->links($mapping, 'targets');
     }
 
     private function links(Mapping $mapping, string $relation = 'tags'): LinkSet
     {
-        return (new Repository($this->db, $mapping, parameterLimit: 900))->links($relation);
+        return (new Repository(Database::fromDbal($this->connection, parameterLimit: 900), $mapping))->links($relation);
     }
 
     private function caseRows(string $owner = 'owner-a'): array
     {
-        return $this->db->fetchAllAssociative(
+        return $this->connection->fetchAllAssociative(
             'SELECT l.owner_id, l.target_id FROM case_links l JOIN case_owners o ON o.id = l.owner_id'
                 . ' WHERE o.id = ? ORDER BY l.target_id',
             [$owner],
         );
     }
 
+    /** @return list<list<mixed>> The values each logged statement bound. */
+    private function boundValues(): array
+    {
+        return array_map(static fn (array $query): array => array_values($query['params']), $this->log->queries);
+    }
+
     private function ids(int $owner): array
     {
-        return array_map('intval', $this->db->fetchFirstColumn(
+        return array_map('intval', $this->connection->fetchFirstColumn(
             'SELECT tag_id FROM product_tag WHERE product_id = ? ORDER BY tag_id',
             [$owner],
         ));

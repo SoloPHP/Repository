@@ -7,269 +7,105 @@ namespace Solo\Repository;
 use DateTime;
 use DateTimeImmutable;
 use DateTimeZone;
-use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Query\QueryBuilder;
+use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
-use Solo\Repository\Internal\Database;
 use Solo\Repository\Internal\Dialect;
 use Solo\Repository\Internal\FieldValue;
-use Solo\Repository\Internal\KeyType;
-use Solo\Repository\Internal\LoadPlan;
+use Solo\Repository\Internal\Insert;
 use Solo\Repository\Internal\PredicateCompiler;
+use Solo\Repository\Internal\ReadExecutor;
 use Solo\Repository\Internal\RowMapper;
 use Solo\Repository\Internal\SoftDelete;
+use Solo\Repository\Internal\Sql;
 
 /**
  * Explicit writes and independent read queries over one mapped table.
  *
- * An application may extend it with a readonly class that fixes the mapping in
- * its own constructor, giving each table a typed service to inject, and adds
- * methods of its own. The public methods are final: a subclass adds to the
- * repository and cannot change what it does.
+ * Extend MappedRepository for a fixed mapping or Repository for a custom constructor.
+ * Read modifiers return an independent query without writes.
  *
  * @template-covariant T of object
+ * @extends ReadQuery<T>
  */
-readonly class Repository
+readonly class Repository extends ReadQuery
 {
-    private Database $db;
-
+    private Sql $sql;
     /** @var RowMapper<T> */
     private RowMapper $mapper;
 
-    /**
-     * @param Mapping<T> $mapping
-     * @param int|null $parameterLimit Bound parameters per statement; defaults to the platform limit.
-     */
-    public function __construct(Connection $connection, private Mapping $mapping, ?int $parameterLimit = null)
+    /** @param Mapping<T> $mapping */
+    public function __construct(protected Database $db, private Mapping $mapping)
     {
-        $this->db = new Database($connection, $parameterLimit);
-        $this->mapper = new RowMapper($mapping, $this->db);
-    }
-
-    /** @return ReadQuery<T> */
-    final public function read(): ReadQuery
-    {
-        return new ReadQuery($this->db, $this->mapping, Visibility::Active, null, LoadPlan::from([]));
-    }
-
-    /** @return ReadQuery<T> */
-    final public function withLocale(string $locale, ?string $fallback = null): ReadQuery
-    {
-        return $this->read()->withLocale($locale, $fallback);
-    }
-
-    /**
-     * @param list<string|Load> $relations
-     * @return ReadQuery<T>
-     */
-    final public function with(array $relations): ReadQuery
-    {
-        return $this->read()->with($relations);
-    }
-
-    /**
-     * read()->withVisibility(): the same reads over the deleted rows, or over all of them.
-     *
-     * @return ReadQuery<T>
-     */
-    final public function withVisibility(Visibility $visibility): ReadQuery
-    {
-        return $this->read()->withVisibility($visibility);
-    }
-
-    /**
-     * read()->forUpdate(): the same reads, locking the rows they read (ReadQuery::forUpdate()).
-     *
-     * @return ReadQuery<T>
-     */
-    final public function forUpdate(): ReadQuery
-    {
-        return $this->read()->forUpdate();
-    }
-
-    /**
-     * The reads of read() with its settings, for a read that changes none of them: the active
-     * rows, no locale beyond the mapping's default, no relations and no lock.
-     *
-     * @return T|null
-     */
-    final public function find(int|string $id): ?object
-    {
-        return $this->read()->find($id);
-    }
-
-    /**
-     * @return T
-     * @throws RecordNotFoundException When no active row has the ID.
-     */
-    final public function findOrFail(int|string $id): object
-    {
-        return $this->read()->findOrFail($id);
-    }
-
-    /**
-     * @param list<int|string> $ids
-     * @return array<T> By ID (ReadQuery::findMany()).
-     */
-    final public function findMany(array $ids): array
-    {
-        return $this->read()->findMany($ids);
-    }
-
-    /**
-     * @param array<string, mixed>|Filter $criteria
-     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
-     * @return T|null
-     */
-    final public function findOneBy(array|Filter $criteria, array $orderBy = []): ?object
-    {
-        return $this->read()->findOneBy($criteria, $orderBy);
-    }
-
-    /**
-     * @param array<string, mixed>|Filter $criteria
-     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
-     * @return list<T>
-     */
-    final public function findBy(
-        array|Filter $criteria = [],
-        array $orderBy = [],
-        ?int $limit = null,
-        int $offset = 0,
-    ): array {
-        return $this->read()->findBy($criteria, $orderBy, $limit, $offset);
-    }
-
-    /**
-     * @param array<string, mixed>|Filter $criteria
-     * @return Page<T>
-     */
-    final public function page(PageRequest $request, array|Filter $criteria = []): Page
-    {
-        return $this->read()->page($request, $criteria);
-    }
-
-    /** @param array<string, mixed>|Filter $criteria */
-    final public function exists(array|Filter $criteria = []): bool
-    {
-        return $this->read()->exists($criteria);
-    }
-
-    /** @param array<string, mixed>|Filter $criteria */
-    final public function count(array|Filter $criteria = []): int
-    {
-        return $this->read()->count($criteria);
-    }
-
-    /**
-     * @param list<string> $columns
-     * @param array<string, mixed>|Filter $criteria
-     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
-     * @return list<array<string, mixed>>
-     */
-    final public function rows(
-        array $columns,
-        array|Filter $criteria = [],
-        array $orderBy = [],
-        ?int $limit = null,
-        int $offset = 0,
-    ): array {
-        return $this->read()->rows($columns, $criteria, $orderBy, $limit, $offset);
-    }
-
-    /**
-     * @param array<string, mixed>|Filter $criteria
-     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
-     * @return list<mixed>
-     */
-    final public function pluck(
-        string $field,
-        array|Filter $criteria = [],
-        array $orderBy = [],
-        ?int $limit = null,
-        int $offset = 0,
-    ): array {
-        return $this->read()->pluck($field, $criteria, $orderBy, $limit, $offset);
-    }
-
-    /**
-     * @param array<string, mixed>|Filter $criteria
-     * @param array<string, string> $orderBy Fields, or relation paths to fields of BelongsTo targets.
-     */
-    final public function value(string $field, array|Filter $criteria = [], array $orderBy = []): mixed
-    {
-        return $this->read()->value($field, $criteria, $orderBy);
+        if (func_num_args() > 2) {
+            throw new InvalidArgumentException('Configure the parameter limit on Database.');
+        }
+        $this->sql = $db->sql;
+        $this->mapper = new RowMapper($mapping, $this->sql);
+        parent::__construct(new ReadExecutor($this->mapper));
     }
 
     final public function links(string $relation): LinkSet
     {
-        return new LinkSet($this->db, $this->mapping, $relation);
+        return new LinkSet($this->db, $this->mapper, $relation);
     }
 
     final public function translations(): TranslationStore
     {
-        return new TranslationStore($this->db, $this->mapping);
+        return new TranslationStore($this->db, $this->mapper);
     }
 
     /** @param array<string, mixed> $data */
     final public function insert(array $data): int
     {
-        return $this->executeInsert([$this->validateInsert($data)]);
+        return $this->insertQuery()->execute([$this->validateInsert($data)]);
     }
 
     /** @param array<string, mixed> $data */
-    final public function insertGetId(array $data): int|string
+    final public function insertAndGetId(array $data): int|string
     {
-        $key = $this->mapping->requirePrimaryKey('insertGetId()');
-        $data = $this->validateInsert($data);
+        $key = $this->mapping->requirePrimaryKey('insertAndGetId()');
+
+        return $this->insertValidatedGetId($key, $this->validateInsert($data));
+    }
+
+    /** @param array<string, mixed> $data */
+    private function insertValidatedGetId(string $key, array $data): int|string
+    {
         if (array_key_exists($key, $data)) {
             /** @var int|string $id Normalized by validateInsert(). */
             $id = $data[$key];
-            $this->executeInsert([$data]);
+            $this->insertQuery()->execute([$data]);
 
             return $id;
         }
 
-        $dialect = $this->db->requireDialect('Generated IDs');
-        [$sql, $parameters, $types] = $this->insertStatement([$data]);
-        if ($dialect === Dialect::PostgreSQL) {
-            $result = $this->db->connection->executeQuery(
-                $sql . ' RETURNING ' . $this->db->quote($key),
-                $parameters,
-                $types,
-            );
-            try {
-                $id = $result->fetchOne();
-            } finally {
-                $result->free();
-            }
-        } else {
-            $this->db->connection->executeStatement($sql, $parameters, $types);
-            $id = $this->db->connection->lastInsertId();
-        }
-
-        return $this->mapper->rowId($id);
+        return $this->mapper->key()->fromDatabase($this->insertQuery()->generatedId($data));
     }
 
     /**
-     * insertGetId() and a read of the new row by its ID, as the table stores it: with the defaults
-     * of its columns and the generated ID. The read is the one find() makes, except that it also
-     * sees a row inserted as soft-deleted. The insert and the read are two statements: a row that
-     * another writer removes in between is reported as RecordNotFoundException.
+     * Insert and hydrate the stored row, including database defaults, in one transaction.
      *
      * @param array<string, mixed> $data
      * @return T
      */
-    final public function create(array $data): object
+    final public function insertAndFetch(array $data): object
     {
-        // A mapping that cannot read the row back says so before anything is inserted.
-        $this->mapping->requirePrimaryKey('create()');
-        $this->mapping->requireHydrator('create()');
-        $id = $this->insertGetId($data);
+        $key = $this->mapping->requirePrimaryKey('insertAndFetch()');
+        $this->mapping->requireHydrator('insertAndFetch()');
+        $data = $this->validateInsert($data);
+        // The read binds the new key and, for a translated mapping, its default locale.
+        if ($this->mapping->translations?->defaultLocale !== null) {
+            $this->sql->assertParameters(2);
+        }
 
-        return $this->read()->withVisibility(Visibility::All)->findOrFail($id);
+        return $this->db->transaction(function () use ($key, $data): object {
+            $id = $this->insertValidatedGetId($key, $data);
+
+            return $this->withVisibility(Visibility::All)->findOrFail($id);
+        });
     }
 
     /**
@@ -288,21 +124,8 @@ readonly class Repository
         if ($rows === []) {
             return 0;
         }
-        $columns = array_keys($rows[0]);
-        // An empty row uses the platform's single-row default-values INSERT.
-        $size = $columns === [] ? 1 : min($batchSize, $this->db->batchSize(count($columns)));
-        if (count($rows) <= $size) {
-            return $this->executeInsert($rows);
-        }
 
-        return $this->db->connection->transactional(function () use ($rows, $size): int {
-            $affected = 0;
-            foreach (array_chunk($rows, $size) as $chunk) {
-                $affected += $this->executeInsert($chunk);
-            }
-
-            return $affected;
-        });
+        return $this->insertQuery()->execute($rows, $batchSize);
     }
 
     /**
@@ -337,34 +160,16 @@ readonly class Repository
         // A new row may get an explicit ID, but no upsert changes one, and none changes visibility.
         $this->assertUnreserved($data, $this->mapping->primaryKey);
         $this->assertUnreserved($row, $this->mapping->softDeleteColumn);
+        /** @var non-empty-array<string, mixed> $row It names the key. */
         $row = $this->validateInsert($row);
 
-        // The validated row holds each value as it is bound.
-        $updates = [];
-        foreach (array_keys($data) as $column) {
-            $updates[$column] = [$row[$column], $this->mapping->columnType($column)];
-        }
-        /** @var non-empty-list<string> $keyColumns */
-        $keyColumns = array_keys($key);
-        [$alias, $conflict, $updateParameters, $updateTypes] = $this->db->upsertClause(
-            'Upserts',
-            $keyColumns,
-            $updates,
-        );
-        [$sql, $parameters, $types] = $this->insertStatement([$row], $alias);
-        $this->db->assertParameters(count($parameters) + count($updateParameters));
-
-        $this->db->connection->executeStatement(
-            $sql . $conflict,
-            [...$parameters, ...$updateParameters],
-            [...$types, ...$updateTypes],
-        );
+        $this->insertQuery()->upsert([$row], array_keys($key), array_intersect_key($row, $data));
     }
 
     /** @param array<string, mixed> $patch */
     final public function update(int|string $id, array $patch): int
     {
-        return $this->updateBy([$this->mapping->requirePrimaryKey('update()') => $this->mapper->id($id)], $patch);
+        return $this->updateBy($this->mapper->key('update()')->criteria($id), $patch);
     }
 
     /**
@@ -377,35 +182,38 @@ readonly class Repository
     }
 
     /**
-     * update() and a read of the row, for a caller that goes on with the model: the active row with
-     * the ID as it is after the update, read as find() reads it. RecordNotFoundException tells that
-     * no active row has the ID, which the affected rows of update() do not: MySQL counts none for
-     * a row the patch leaves unchanged. As in findOrFail(), an ID the type of the key rejects is
-     * not found either. The update and the read are two statements: inside a transaction they see
-     * the same row, and outside one a concurrent writer may come between them.
+     * Lock the active row, apply the patch and hydrate the result in one transaction.
+     * An empty patch only reads. Unchanged values still return the matching model.
      *
      * @param array<string, mixed> $patch
      * @return T
      * @throws RecordNotFoundException When no active row has the ID.
      */
-    final public function updateOrFail(int|string $id, array $patch): object
+    final public function updateAndFetch(int|string $id, array $patch): object
     {
-        $key = $this->mapping->requirePrimaryKey('updateOrFail()');
-        $this->mapping->requireHydrator('updateOrFail()');
+        $key = $this->mapper->key('updateAndFetch()');
+        $this->mapping->requireHydrator('updateAndFetch()');
         $patch = $this->validatePatch($patch);
-        try {
-            $normalized = $this->mapper->id($id);
-        } catch (InvalidArgumentException) {
-            throw new RecordNotFoundException($this->mapping->table, $id);
+        if ($patch === []) {
+            return $this->findOrFail($id);
         }
-        $this->executeUpdate([$key => $normalized], $patch, Visibility::Active);
+        $criteria = $key->criteria($id);
 
-        return $this->read()->findOrFail($id);
+        return $this->db->transaction(function () use ($id, $criteria, $patch): object {
+            $locked = $this->forUpdate();
+            if (!$locked->where($criteria)->exists()) {
+                throw new RecordNotFoundException($this->mapping->table, $id);
+            }
+            $this->executeUpdate($criteria, $patch, Visibility::Active);
+
+            // A plain SELECT may still see an older MySQL snapshot after a no-op UPDATE.
+            return $locked->findOrFail($id);
+        });
     }
 
     final public function delete(int|string $id): int
     {
-        return $this->deleteBy([$this->mapping->requirePrimaryKey('delete()') => $this->mapper->id($id)]);
+        return $this->deleteBy($this->mapper->key('delete()')->criteria($id));
     }
 
     /** @param array<string, mixed>|Filter $criteria */
@@ -433,7 +241,7 @@ readonly class Repository
         }
 
         return $this->executeUpdate(
-            [$this->mapping->requirePrimaryKey('restore()') => $this->mapper->id($id)],
+            $this->mapper->key('restore()')->criteria($id),
             [$this->mapping->softDeleteColumn => null],
             Visibility::Deleted,
         );
@@ -441,25 +249,13 @@ readonly class Repository
 
     final public function purge(int|string $id): int
     {
-        return $this->purgeBy([$this->mapping->requirePrimaryKey('purge()') => $this->mapper->id($id)]);
+        return $this->purgeBy($this->mapper->key('purge()')->criteria($id));
     }
 
     /** @param array<string, mixed>|Filter $criteria */
     final public function purgeBy(array|Filter $criteria): int
     {
         return $this->executeDelete($criteria, Visibility::All);
-    }
-
-    /**
-     * Physically deletes every row of the table, the soft-deleted ones included: the one write
-     * without a filter, named so that no empty criteria can ask for it by accident. It runs
-     * DELETE, not TRUNCATE, so it takes part in a transaction and leaves the ID sequence alone.
-     */
-    final public function purgeAll(): int
-    {
-        return (int) $this->db->connection->createQueryBuilder()
-            ->delete($this->db->quote($this->mapping->table))
-            ->executeStatement();
     }
 
     /**
@@ -471,27 +267,18 @@ readonly class Repository
      */
     final public function lockForUpdate(int|string|array $ids): void
     {
-        $column = $this->mapping->requirePrimaryKey('lockForUpdate()');
-        $ids = array_values($this->mapper->ids(is_array($ids) ? $ids : [$ids]));
-        $this->db->assertTransaction();
-        if ($this->mapper->keyType() === KeyType::Integer) {
-            sort($ids);
-        }
+        $primary = $this->mapper->key('lockForUpdate()');
+        $ids = $primary->ordered(is_array($ids) ? $ids : [$ids]);
+        $this->sql->assertTransaction();
 
-        $key = $this->db->quote($column);
-        $type = $this->mapping->columnType($column);
-        foreach (array_chunk($ids, $this->db->keyBatchSize()) as $chunk) {
-            $query = $this->db->connection->createQueryBuilder()
+        $key = $this->sql->quote($primary->column);
+        foreach (array_chunk($ids, $this->sql->keyBatchSize()) as $chunk) {
+            $query = $this->sql->builder()
                 ->select($key)
-                ->from($this->db->quote($this->mapping->table))
+                ->from($this->sql->quote($this->mapping->table))
                 ->orderBy($key);
-            $query->where($this->db->inList($query, $key, $type, $chunk));
-            $result = $this->db->executeLocked($query);
-            try {
-                $result->fetchFirstColumn();
-            } finally {
-                $result->free();
-            }
+            $query->where($this->sql->inList($query, $key, $primary->type, $chunk));
+            $this->sql->fetch($query, static fn (Result $result) => $result->fetchFirstColumn(), locked: true);
         }
     }
 
@@ -507,20 +294,18 @@ readonly class Repository
             if ($data === []) {
                 throw new InvalidArgumentException('Rows of a mapping without a primary key need at least one column.');
             }
-
-            return $data;
-        }
-        if (array_key_exists($key, $data)) {
+        } elseif (array_key_exists($key, $data)) {
             if (!is_int($data[$key]) && !is_string($data[$key])) {
                 throw new InvalidArgumentException('An explicit primary key must be an integer or string.');
             }
-            $data[$key] = $this->mapper->id($data[$key]);
-            if ($this->mapping->generatedId && $data[$key] === 0 && $this->db->dialect() === Dialect::MySQL) {
+            $data[$key] = $this->mapper->key()->normalize($data[$key]);
+            if ($this->mapping->generatedId && $data[$key] === 0 && $this->sql->dialect() === Dialect::MySQL) {
                 throw new InvalidArgumentException('Omit the MySQL generated ID instead of supplying zero.');
             }
         } elseif (!$this->mapping->generatedId) {
             throw new InvalidArgumentException('An explicit primary key is required by this mapping.');
         }
+        $this->sql->assertParameters(count($data));
 
         return $data;
     }
@@ -535,14 +320,14 @@ readonly class Repository
             throw new InvalidArgumentException('Expected a list of insert rows.');
         }
         $validated = [];
-        $columns = null;
+        $first = null;
         foreach ($rows as $row) {
             if (!is_array($row)) {
                 throw new InvalidArgumentException('Every insert row must be an array.');
             }
             $row = $this->validateInsert($row);
-            $columns ??= array_fill_keys(array_keys($row), true);
-            if (count($row) !== count($columns) || array_diff_key($row, $columns) !== []) {
+            $first ??= $row;
+            if (count($row) !== count($first) || array_diff_key($row, $first) !== []) {
                 throw new InvalidArgumentException('Every insert row must contain the same columns.');
             }
             $validated[] = $row;
@@ -557,23 +342,17 @@ readonly class Repository
      */
     private function validateColumns(array $data): array
     {
+        // A copy of the input array would still share its references with the caller.
+        $validated = [];
         foreach ($data as $column => $value) {
             if (!is_string($column)) {
                 throw new InvalidArgumentException('Data must be keyed by mapped column names.');
             }
             $type = $this->mapping->columnType($column);
-            if ($value !== null) {
-                $accepted = FieldValue::accept($column, $type, $value);
-                // Only a backed enum changes, so a row without one is not copied.
-                if ($accepted !== $value) {
-                    $data[$column] = $accepted;
-                }
-            }
+            $validated[$column] = $value === null ? null : FieldValue::accept($column, $type, $value);
         }
-        $this->db->assertParameters(count($data));
 
-        /** @var array<string, mixed> $data Every key was checked above. */
-        return $data;
+        return $validated;
     }
 
     /**
@@ -583,51 +362,15 @@ readonly class Repository
     private function validatePatch(array $patch): array
     {
         $patch = $this->validateColumns($patch);
+        $this->sql->assertParameters(count($patch));
         $this->assertUnreserved($patch, $this->mapping->primaryKey, $this->mapping->softDeleteColumn);
 
         return $patch;
     }
 
-    /** @param non-empty-list<array<string, mixed>> $rows Validated rows with the same columns. */
-    private function executeInsert(array $rows): int
+    private function insertQuery(): Insert
     {
-        [$sql, $parameters, $types] = $this->insertStatement($rows);
-
-        return (int) $this->db->connection->executeStatement($sql, $parameters, $types);
-    }
-
-    /**
-     * One multi-row INSERT with positional parameters; no columns means one default-values row.
-     *
-     * @param non-empty-list<array<string, mixed>> $rows Validated rows with the same columns.
-     * @param string|null $alias The name of the target table within the statement, if not its own.
-     * @return array{string, list<mixed>, list<string>}
-     */
-    private function insertStatement(array $rows, ?string $alias = null): array
-    {
-        $columns = array_keys($rows[0]);
-        if ($columns === []) {
-            return [
-                $this->db->platform()->getEmptyIdentityInsertSQL(
-                    $this->db->quote($this->mapping->table),
-                    $this->db->quote($this->mapping->requirePrimaryKey('An insert of default values')),
-                ),
-                [],
-                [],
-            ];
-        }
-
-        $columnTypes = array_map($this->mapping->columnType(...), $columns);
-        $parameters = [];
-        $types = [];
-        foreach ($rows as $row) {
-            foreach ($columns as $index => $column) {
-                $parameters[] = $row[$column];
-                $types[] = $columnTypes[$index];
-            }
-        }
-
-        return [$this->db->insertSql($this->mapping->table, $columns, count($rows), $alias), $parameters, $types];
+        return new Insert($this->db, $this->mapping->table, $this->mapping->columns, $this->mapping->primaryKey);
     }
 
     /**
@@ -649,40 +392,40 @@ readonly class Repository
      */
     private function executeUpdate(array|Filter $criteria, array $patch, Visibility $visibility): int
     {
-        $builder = $this->db->connection->createQueryBuilder()->update($this->db->quote($this->mapping->table));
+        $builder = $this->sql->builder()->update($this->sql->quote($this->mapping->table));
         foreach ($patch as $column => $value) {
             $builder->set(
-                $this->db->quote($column),
+                $this->sql->quote($column),
                 $builder->createNamedParameter($value, $this->mapping->columnType($column)),
             );
         }
         $matches = $this->restrictWrite($builder, $criteria, $visibility);
 
-        return $patch === [] || !$matches ? 0 : (int) $builder->executeStatement();
+        return $patch === [] || !$matches ? 0 : $this->sql->execute($builder);
     }
 
     /** @param array<string, mixed>|Filter $criteria */
     private function executeDelete(array|Filter $criteria, Visibility $visibility): int
     {
-        $builder = $this->db->connection->createQueryBuilder()->delete($this->db->quote($this->mapping->table));
+        $builder = $this->sql->builder()->delete($this->sql->quote($this->mapping->table));
 
-        return $this->restrictWrite($builder, $criteria, $visibility) ? (int) $builder->executeStatement() : 0;
+        return $this->restrictWrite($builder, $criteria, $visibility)
+            ? $this->sql->execute($builder)
+            : 0;
     }
 
     /** @param array<string, mixed>|Filter $criteria */
     private function restrictWrite(QueryBuilder $builder, array|Filter $criteria, Visibility $visibility): bool
     {
-        $condition = (new PredicateCompiler($this->db, $this->mapping, $builder))->compile($criteria);
+        $condition = (new PredicateCompiler($this->sql, $this->mapping, $builder))->compile($criteria);
         if ($condition === true) {
-            throw new InvalidArgumentException(
-                'A write requires a nonempty filter; purgeAll() deletes every row, and other all-row writes are SQL.',
-            );
+            throw new InvalidArgumentException('A write requires a nonempty filter; use DBAL for all-row writes.');
         }
         if ($condition === false) {
             return false;
         }
         $builder->where($condition);
-        $visible = SoftDelete::condition($this->mapping, $visibility, $this->db->quote(...));
+        $visible = SoftDelete::condition($this->mapping, $visibility, $this->sql->quote(...));
         if ($visible !== null) {
             $builder->andWhere($visible);
         }

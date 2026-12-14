@@ -11,13 +11,18 @@ use Solo\Repository\Internal\Locale;
 
 final readonly class Translations
 {
-    /** @var array<string, string> The translated columns and their DBAL types, string or text. */
+    /** @var list<string> */
     public array $columns;
 
     /**
-     * @param array<array-key, string> $columns The translated columns: a list of names, each read as a
-     *                                          string, or names with their DBAL type, string or text.
-     *                                          Both read and write the same; one array may mix the forms.
+     * TEXT also converts streams returned by drivers for large values.
+     * @internal
+     * @var array<string, string>
+     */
+    public array $types;
+
+    /**
+     * @param list<string> $columns Translated fields, read as strings or NULL.
      * @param string|null $defaultLocale The locale of reads that name none. Without it, such reads
      *                                   join no translations and return NULL translated fields.
      */
@@ -39,47 +44,34 @@ final readonly class Translations
             throw new InvalidArgumentException('Translation foreign key and locale column must be different.');
         }
 
-        $this->columns = self::columns($columns, $foreignKey, $localeColumn);
+        $this->types = $this->columnTypes($columns);
+        $this->columns = array_keys($this->types);
     }
 
     /**
      * @param array<mixed> $columns
      * @return array<string, string>
      */
-    private static function columns(array $columns, string $foreignKey, string $localeColumn): array
+    private function columnTypes(array $columns): array
     {
-        if ($columns === []) {
-            throw new InvalidArgumentException('Translations require at least one translated column.');
+        if ($columns === [] || !array_is_list($columns)) {
+            throw new InvalidArgumentException('Translations require a non-empty list of column names.');
         }
-
-        $typed = [];
-        foreach ($columns as $column => $type) {
-            // A list entry is a column name, read as a string.
-            if (is_int($column)) {
-                [$column, $type] = [$type, Types::STRING];
-            }
+        $types = [];
+        foreach ($columns as $column) {
             if (!is_string($column)) {
-                throw new InvalidArgumentException(
-                    'Translation columns must be column names, or column names with their types.',
-                );
+                throw new InvalidArgumentException('Translation columns must be strings.');
             }
-
             Identifier::assert($column);
-
-            if ($column === $foreignKey || $column === $localeColumn) {
+            if ($column === $this->foreignKey || $column === $this->localeColumn) {
                 throw new InvalidArgumentException('Translation key and locale columns cannot be translated fields.');
             }
-
-            if (!in_array($type, [Types::STRING, Types::TEXT], true)) {
-                throw new InvalidArgumentException('Translated columns must use the DBAL string or text type.');
-            }
-
-            if (array_key_exists($column, $typed)) {
+            if (isset($types[$column])) {
                 throw new InvalidArgumentException(sprintf('Translated column "%s" is named twice.', $column));
             }
-            $typed[$column] = $type;
+            $types[$column] = Types::TEXT;
         }
 
-        return $typed;
+        return $types;
     }
 }

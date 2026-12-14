@@ -22,14 +22,15 @@ export default defineConfig({
       { text: 'Guide', link: '/guide/' },
       { text: 'API', link: '/guide/api' },
       { text: 'Details', link: '/guide/details' },
-      { text: 'v1.7.0', link: 'https://github.com/SoloPHP/Repository/releases' },
+      { text: 'Releases', link: 'https://github.com/SoloPHP/Repository/releases' },
     ],
 
     sidebar: [
       {
-        text: 'Solo Repository · 1.7',
+        text: 'Solo Repository · 2.0',
         items: [
           { text: 'Getting started', link: '/guide/' },
+          { text: 'Upgrading to 2.0', link: '/guide/upgrade' },
           { text: 'API reference', link: '/guide/api' },
           { text: 'Behavior in detail', link: '/guide/details' },
         ],

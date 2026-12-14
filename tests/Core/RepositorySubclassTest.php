@@ -9,6 +9,7 @@ use Doctrine\DBAL\DriverManager;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
+use Solo\Repository\Database;
 use Solo\Repository\Repository;
 use Solo\Repository\Tests\Core\Fixtures\Note;
 use Solo\Repository\Tests\Core\Fixtures\NoteRepository;
@@ -27,11 +28,11 @@ final class RepositorySubclassTest extends TestCase
 
     public function testASubclassFixesItsMappingAndAddsItsOwnMethods(): void
     {
-        $notes = new NoteRepository($this->db);
-        $id = $notes->insertGetId(['title' => 'Write tests']);
+        $notes = new NoteRepository(Database::fromDbal($this->db));
+        $id = $notes->insertAndGetId(['title' => 'Write tests']);
         $notes->insert(['title' => 'Ship', 'done' => 1]);
 
-        $note = $notes->read()->find($id);
+        $note = $notes->find($id);
         self::assertInstanceOf(Note::class, $note);
         self::assertSame('Write tests', $note->title);
         self::assertSame(['Write tests'], array_map(static fn (Note $note): string => $note->title, $notes->open()));

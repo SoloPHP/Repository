@@ -6,53 +6,33 @@ namespace Solo\Repository\Tests\Core;
 
 use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
-use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
-use Psr\Log\AbstractLogger;
 use RuntimeException;
+use Solo\Repository\Database;
+use Solo\Repository\DatabaseException;
 use Solo\Repository\Mapping;
 use Solo\Repository\Repository;
-use Solo\Repository\Translations;
 use Solo\Repository\TranslationStore;
-use Stringable;
+use Solo\Repository\Translations;
 
-final class TranslationStoreTest extends TestCase
+final class TranslationStoreTest extends SqliteTestCase
 {
-    private Connection $connection;
     private TranslationStore $store;
-    private AbstractLogger $log;
 
     protected function setUp(): void
     {
-        $this->log = new class extends AbstractLogger {
-            public array $sql = [];
-
-            public function log($level, string|Stringable $message, array $context = []): void
-            {
-                if (isset($context['sql'])) {
-                    $this->sql[] = $context['sql'];
-                }
-            }
-        };
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(
-            ['driver' => 'pdo_sqlite', 'memory' => true],
-            $configuration,
-        );
+        parent::setUp();
         $this->connection->executeStatement('PRAGMA foreign_keys = ON');
         $this->connection->executeStatement('CREATE TABLE items (
             id INTEGER PRIMARY KEY, sku TEXT NOT NULL, deleted_at DATETIME
@@ -68,12 +48,7 @@ final class TranslationStoreTest extends TestCase
         $this->connection->insert('items', ['id' => 1, 'sku' => 'active']);
         $this->connection->insert('items', ['id' => 2, 'sku' => 'deleted', 'deleted_at' => '2026-01-01 12:00:00']);
         $this->store = $this->translationStore($this->connection, $this->mapping());
-        $this->log->sql = [];
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
+        $this->log->reset();
     }
 
     public function testSaveUsesOneAtomicStatementWithoutReadingOrHydrating(): void
@@ -87,8 +62,8 @@ final class TranslationStoreTest extends TestCase
         $store = $this->translationStore($this->connection, $mapping);
         $store->save('1', 'uk', ['name' => 'Стіл']);
 
-        self::assertCount(1, $this->log->sql);
-        self::assertStringStartsWith('INSERT INTO', $this->log->sql[0]);
+        self::assertCount(1, $this->log->statements());
+        self::assertStringStartsWith('INSERT INTO', $this->log->statements()[0]);
         self::assertFalse($this->connection->isTransactionActive());
         self::assertSame(['name' => 'Стіл', 'description' => 'database description'], $store->get(1, 'uk'));
     }
@@ -116,6 +91,19 @@ final class TranslationStoreTest extends TestCase
         self::assertNull($this->store->get(1, 'de'));
     }
 
+    public function testLocaleOperationsRespectTheParameterLimit(): void
+    {
+        $store = $this->translationStore($this->connection, $this->mapping(), 1);
+        foreach (['get', 'delete'] as $operation) {
+            try {
+                $store->{$operation}(1, 'uk');
+                self::fail($operation . ' needs two parameters.');
+            } catch (InvalidArgumentException) {
+                self::assertSame([], $this->log->statements());
+            }
+        }
+    }
+
     public function testGetReturnsOnlyConfiguredFieldsForTheRequestedOwnerAndLocale(): void
     {
         $this->store->save(1, 'en', ['name' => 'English']);
@@ -133,21 +121,21 @@ final class TranslationStoreTest extends TestCase
         $this->store->save(1, 'uk', ['name' => 'Українська', 'description' => null]);
         $this->store->save(1, 'en', ['name' => 'English']);
         $this->store->save(2, 'de', ['name' => 'Other owner']);
-        $this->log->sql = [];
+        $this->log->reset();
 
         self::assertSame([
             'en' => ['name' => 'English', 'description' => 'database description'],
             'uk' => ['name' => 'Українська', 'description' => null],
         ], $this->store->all('1'));
-        self::assertCount(1, $this->log->sql);
+        self::assertCount(1, $this->log->statements());
         self::assertSame([], $this->store->all(999));
 
-        $this->log->sql = [];
+        $this->log->reset();
         try {
             $this->store->all('01');
             self::fail('A non-canonical integer ID must be rejected.');
         } catch (InvalidArgumentException) {
-            self::assertSame([], $this->log->sql);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -167,11 +155,11 @@ final class TranslationStoreTest extends TestCase
         $this->store->save(1, 'en', ['name' => 'English']);
         $this->store->save(1, 'uk', ['name' => 'Українська']);
         $this->store->save(2, 'en', ['name' => 'Other']);
-        $this->log->sql = [];
+        $this->log->reset();
 
         self::assertSame(1, $this->store->delete('1', 'en'));
-        self::assertCount(1, $this->log->sql);
-        self::assertStringStartsWith('DELETE FROM', $this->log->sql[0]);
+        self::assertCount(1, $this->log->statements());
+        self::assertStringStartsWith('DELETE FROM', $this->log->statements()[0]);
         self::assertSame(0, $this->store->delete(1, 'en'));
         self::assertNull($this->store->get(1, 'en'));
         self::assertNotNull($this->store->get(1, 'uk'));
@@ -182,7 +170,7 @@ final class TranslationStoreTest extends TestCase
     {
         $this->store->save(1, 'en', []);
         $this->store->save(999, 'en', []);
-        self::assertSame([], $this->log->sql);
+        self::assertSame([], $this->log->statements());
         self::assertNull($this->store->get(1, 'en'));
     }
 
@@ -214,7 +202,8 @@ final class TranslationStoreTest extends TestCase
                 $this->store->save(999, 'en', ['name' => 'Missing owner']);
             });
             self::fail('Expected a foreign key violation.');
-        } catch (ForeignKeyConstraintViolationException) {
+        } catch (DatabaseException $error) {
+            self::assertInstanceOf(ForeignKeyConstraintViolationException::class, $error->getPrevious());
             self::assertNull($this->store->get(1, 'en'));
             self::assertNull($this->store->get(999, 'en'));
             self::assertFalse($this->connection->isTransactionActive());
@@ -228,7 +217,7 @@ final class TranslationStoreTest extends TestCase
         try {
             $this->store->save(1, 'en', $patch);
         } finally {
-            self::assertSame([], $this->log->sql);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -263,7 +252,7 @@ final class TranslationStoreTest extends TestCase
                 $this->store->{$operation}($id, $locale);
             }
         } finally {
-            self::assertSame([], $this->log->sql);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -294,14 +283,14 @@ final class TranslationStoreTest extends TestCase
             hydrate: static fn (array $row): object => (object) $row,
             primaryKey: 'key',
             generatedId: false,
-            translations: new Translations('group', 'order', ['select' => Types::TEXT], 'en', 'where'),
+            translations: new Translations('group', 'order', ['select'], 'en', 'where'),
         ));
-        $this->log->sql = [];
+        $this->log->reset();
         $store->save($id, $locale, ['select' => $value]);
-        self::assertCount(1, $this->log->sql);
-        self::assertStringNotContainsString($id, $this->log->sql[0]);
-        self::assertStringNotContainsString($locale, $this->log->sql[0]);
-        self::assertStringNotContainsString($value, $this->log->sql[0]);
+        self::assertCount(1, $this->log->statements());
+        self::assertStringNotContainsString($id, $this->log->statements()[0]);
+        self::assertStringNotContainsString($locale, $this->log->statements()[0]);
+        self::assertStringNotContainsString($value, $this->log->statements()[0]);
         self::assertSame(['select' => $value], $store->get($id, $locale));
         self::assertSame(1, $store->delete($id, $locale));
         self::assertSame(2, (int) $this->connection->fetchOne('SELECT COUNT(*) FROM items'));
@@ -315,23 +304,23 @@ final class TranslationStoreTest extends TestCase
                 . 'locale TEXT, name TEXT, UNIQUE(owner_id, locale))',
         );
         $this->connection->insert('owners', ['id' => 'Owner']);
-        $repository = new Repository($this->connection, new Mapping(
+        $repository = new Repository($this->db, new Mapping(
             table: 'owners',
             columns: ['id' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
             generatedId: false,
-            translations: new Translations('owner_translations', 'owner_id', ['name' => Types::STRING], 'en'),
+            translations: new Translations('owner_translations', 'owner_id', ['name'], 'en'),
         ));
         $store = $repository->translations();
         $store->save('OWNER', 'en', ['name' => 'First']);
         $store->save('owner', 'en', ['name' => 'Updated']);
 
         self::assertSame(['name' => 'Updated'], $store->get('oWnEr', 'en'));
-        self::assertSame(1, $repository->read()->count());
-        self::assertSame(1, $repository->read()->count(['name !=' => null]));
+        self::assertSame(1, $repository->count());
+        self::assertSame(1, $repository->where(['name !=' => null])->count());
         self::assertSame(
             [['id' => 'Owner', 'name' => 'Updated']],
-            $repository->read()->rows(['id', 'name'], limit: 2),
+            $repository->rows(['id', 'name'], limit: 2),
         );
         self::assertSame(1, $store->delete('oWnEr', 'en'));
         self::assertNull($store->get('Owner', 'en'));
@@ -360,7 +349,7 @@ final class TranslationStoreTest extends TestCase
             translations: new Translations(
                 'excluded',
                 'item_id',
-                ['name' => Types::STRING, 'description' => Types::TEXT],
+                ['name', 'description'],
                 'en',
             ),
         );
@@ -374,7 +363,7 @@ final class TranslationStoreTest extends TestCase
     #[DataProvider('baseWriteOperations')]
     public function testTranslatedFieldsStayOutOfBaseWritesAndWriteCriteria(string $operation): void
     {
-        $repository = new Repository($this->connection, $this->mapping());
+        $repository = new Repository($this->db, $this->mapping());
         $this->expectException(InvalidArgumentException::class);
         try {
             match ($operation) {
@@ -384,7 +373,7 @@ final class TranslationStoreTest extends TestCase
                 'deleteBy' => $repository->deleteBy(['name' => 'Translation']),
             };
         } finally {
-            self::assertSame([], $this->log->sql);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -403,7 +392,7 @@ final class TranslationStoreTest extends TestCase
             'INSERT INTO "excluded" AS "br_target" ("item_id", "locale", "name") VALUES (?, ?, ?)'
                 . ' ON CONFLICT ("item_id", "locale") DO UPDATE SET "name" = excluded."name"',
             [7, 'uk', 'Desk'],
-            [Types::INTEGER, Types::STRING, Types::STRING],
+            [Types::INTEGER, Types::STRING, Types::TEXT],
         )->willReturn(1);
 
         $mapping = new Mapping(
@@ -413,7 +402,7 @@ final class TranslationStoreTest extends TestCase
             translations: new Translations(
                 'excluded',
                 'item_id',
-                ['name' => Types::STRING, 'description' => Types::TEXT],
+                ['name', 'description'],
                 'en',
             ),
         );
@@ -428,7 +417,7 @@ final class TranslationStoreTest extends TestCase
             'INSERT INTO `item_translations` (`item_id`, `locale`, `description`, `name`) VALUES (?, ?, ?, ?)'
                 . ' ON DUPLICATE KEY UPDATE `description` = ?, `name` = ?',
             [7, 'uk', null, '', null, ''],
-            [Types::INTEGER, Types::STRING, Types::TEXT, Types::STRING, Types::TEXT, Types::STRING],
+            [Types::INTEGER, Types::STRING, Types::TEXT, Types::TEXT, Types::TEXT, Types::TEXT],
         )->willReturn(1);
 
         $this->translationStore($connection, $this->mapping())->save('7', 'uk', ['description' => null, 'name' => '']);
@@ -457,7 +446,7 @@ final class TranslationStoreTest extends TestCase
             'INSERT INTO `item_translations` (`item_id`, `locale`, `name`) VALUES (?, ?, ?)'
                 . ' ON DUPLICATE KEY UPDATE `name` = ?',
             [7, 'uk', 'Desk', 'Desk'],
-            [Types::INTEGER, Types::STRING, Types::STRING, Types::STRING],
+            [Types::INTEGER, Types::STRING, Types::TEXT, Types::TEXT],
         )->willReturn(1);
 
         $this->translationStore($connection, $this->mapping())->save(7, 'uk', ['name' => 'Desk']);
@@ -472,9 +461,9 @@ final class TranslationStoreTest extends TestCase
     ): void {
         $columns = [];
         for ($index = 0; $index < $fieldCount; $index++) {
-            $columns['field_' . $index] = Types::STRING;
+            $columns[] = 'field_' . $index;
         }
-        $patch = array_fill_keys(array_slice(array_keys($columns), 0, $patchCount), 'value');
+        $patch = array_fill_keys(array_slice($columns, 0, $patchCount), 'value');
         $connection = $this->mockConnection($platform);
         if ($parameters !== null) {
             $connection->expects(self::once())->method('executeStatement')->with(
@@ -511,10 +500,10 @@ final class TranslationStoreTest extends TestCase
     public function testSeedInsertsOnlyMissingLocalesAndKeepsExistingTranslations(): void
     {
         $this->store->save(1, 'en', ['name' => 'Existing', 'description' => 'Kept']);
-        $this->log->sql = [];
+        $this->log->reset();
 
         self::assertSame(2, $this->store->seed(1, ['en', 'uk', 'de', 'uk'], ['name' => 'Seeded']));
-        self::assertCount(1, $this->log->sql);
+        self::assertCount(1, $this->log->statements());
         self::assertSame(['name' => 'Existing', 'description' => 'Kept'], $this->store->get(1, 'en'));
         self::assertSame(['name' => 'Seeded', 'description' => 'database description'], $this->store->get(1, 'uk'));
         self::assertSame(['name' => 'Seeded', 'description' => 'database description'], $this->store->get(1, 'de'));
@@ -526,7 +515,7 @@ final class TranslationStoreTest extends TestCase
     {
         self::assertSame(0, $this->store->seed(1, [], ['name' => 'Unused']));
         self::assertSame(0, $this->store->seed(1, ['en'], []));
-        self::assertSame([], $this->log->sql);
+        self::assertSame([], $this->log->statements());
     }
 
     #[DataProvider('invalidSeeds')]
@@ -536,7 +525,7 @@ final class TranslationStoreTest extends TestCase
         try {
             $this->store->seed($id, $locales, $values);
         } finally {
-            self::assertSame([], $this->log->sql);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -562,19 +551,19 @@ final class TranslationStoreTest extends TestCase
             translations: new Translations(
                 'checked_translations',
                 'item_id',
-                ['name' => Types::STRING, 'description' => Types::TEXT],
+                ['name', 'description'],
                 'en',
             ),
         );
         $store = $this->translationStore($this->connection, $mapping, 8);
-        $this->log->sql = [];
+        $this->log->reset();
 
         self::assertSame(3, $store->seed(1, ['en', 'uk', 'de'], ['name' => 'Seeded']));
-        self::assertCount(2, $this->log->sql);
+        self::assertCount(2, $this->log->statements());
         try {
             $store->seed(2, ['en', 'uk', 'xx'], ['name' => 'Rolled back']);
             self::fail('The CHECK constraint must reject the second chunk.');
-        } catch (\Doctrine\DBAL\Exception\DriverException) {
+        } catch (DatabaseException) {
             self::assertNull($store->get(2, 'en'));
             self::assertFalse($this->connection->isTransactionActive());
         }
@@ -587,7 +576,7 @@ final class TranslationStoreTest extends TestCase
             'INSERT INTO `item_translations` (`item_id`, `locale`, `name`)'
                 . ' VALUES (?, ?, ?), (?, ?, ?) ON DUPLICATE KEY UPDATE `item_id` = `item_id`',
             [7, 'en', 'Desk', 7, 'uk', 'Desk'],
-            [Types::INTEGER, Types::STRING, Types::STRING, Types::INTEGER, Types::STRING, Types::STRING],
+            [Types::INTEGER, Types::STRING, Types::TEXT, Types::INTEGER, Types::STRING, Types::TEXT],
         )->willReturn(1);
 
         self::assertSame(1, $this->translationStore($connection, $this->mapping())->seed('7', ['en', 'uk'], [
@@ -602,7 +591,7 @@ final class TranslationStoreTest extends TestCase
             'INSERT INTO "item_translations" AS "br_target" ("item_id", "locale", "name", "description")'
                 . ' VALUES (?, ?, ?, ?) ON CONFLICT ("item_id", "locale") DO NOTHING',
             [7, 'uk', 'Desk', 'Oak'],
-            [Types::INTEGER, Types::STRING, Types::STRING, Types::TEXT],
+            [Types::INTEGER, Types::STRING, Types::TEXT, Types::TEXT],
         )->willReturn(1);
 
         self::assertSame(1, $this->translationStore($connection, $this->mapping())->seed(7, ['uk'], [
@@ -677,7 +666,7 @@ final class TranslationStoreTest extends TestCase
         return new Translations(
             table: 'item_translations',
             foreignKey: 'item_id',
-            columns: ['name' => Types::STRING, 'description' => Types::TEXT],
+            columns: ['name', 'description'],
             defaultLocale: 'en',
         );
     }
@@ -693,6 +682,6 @@ final class TranslationStoreTest extends TestCase
 
     private function translationStore(Connection $connection, Mapping $mapping, ?int $limit = null): TranslationStore
     {
-        return (new Repository($connection, $mapping, parameterLimit: $limit))->translations();
+        return (new Repository(Database::fromDbal($connection, parameterLimit: $limit), $mapping))->translations();
     }
 }

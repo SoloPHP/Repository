@@ -5,16 +5,10 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use Closure;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
-use Psr\Log\AbstractLogger;
 use Solo\Repository\Filter;
 use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
@@ -25,35 +19,16 @@ use Solo\Repository\Relations\HasOne;
 use Solo\Repository\Repository;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
-use Stringable;
 
-final class KeylessMappingTest extends TestCase
+final class KeylessMappingTest extends SqliteTestCase
 {
-    private Connection $connection;
-    private AbstractLogger $logger;
     private Mapping $stores;
     private Mapping $currencies;
     private Repository $stocks;
 
     protected function setUp(): void
     {
-        $this->logger = new class extends AbstractLogger {
-            /** @var list<string> */
-            public array $queries = [];
-
-            public function log($level, string|Stringable $message, array $context = []): void
-            {
-                if (isset($context['sql'])) {
-                    $this->queries[] = $context['sql'];
-                }
-            }
-        };
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->logger)]);
-        $this->connection = DriverManager::getConnection(
-            ['driver' => 'pdo_sqlite', 'memory' => true],
-            $configuration,
-        );
+        parent::setUp();
         $statements = [
             'CREATE TABLE stores (id INTEGER PRIMARY KEY, name TEXT NOT NULL)',
             'CREATE TABLE currencies (code TEXT PRIMARY KEY COLLATE NOCASE, name TEXT NOT NULL)',
@@ -77,19 +52,14 @@ final class KeylessMappingTest extends TestCase
             primaryKey: 'code',
             generatedId: false,
         );
-        $this->stocks = new Repository($this->connection, $this->stockMapping());
+        $this->stocks = new Repository($this->db, $this->stockMapping());
         $this->stocks->insertMany([
             ['product_id' => 1, 'store_id' => 1, 'quantity' => 5, 'currency_code' => 'eur'],
             ['product_id' => 1, 'store_id' => 2, 'quantity' => 2, 'currency_code' => 'UAH'],
             ['product_id' => 2, 'store_id' => 1, 'quantity' => 7, 'currency_code' => null],
             ['product_id' => 3, 'store_id' => 3, 'quantity' => 1, 'currency_code' => 'EUR'],
         ]);
-        $this->logger->queries = [];
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
+        $this->log->reset();
     }
 
     public function testRowsAreReadInsertedAndChangedByCriteria(): void
@@ -99,20 +69,20 @@ final class KeylessMappingTest extends TestCase
         self::assertFalse($mapping->generatedId);
 
         self::assertSame(1, $this->stocks->insert(['product_id' => 2, 'store_id' => 2, 'quantity' => 4]));
-        $read = $this->stocks->read();
+        $read = $this->stocks;
         self::assertSame(
             [[1, 1, 5], [1, 2, 2], [2, 1, 7], [2, 2, 4], [3, 3, 1]],
             array_map(
                 static fn (object $stock): array => [$stock->product_id, $stock->store_id, $stock->quantity],
-                $read->findBy(orderBy: ['product_id' => 'ASC', 'store_id' => 'ASC']),
+                $read->all(orderBy: ['product_id' => 'ASC', 'store_id' => 'ASC']),
             ),
         );
-        self::assertSame(2, $read->count(['product_id' => 1]));
+        self::assertSame(2, $read->where(['product_id' => 1])->count());
         self::assertSame(19, $read->sum('quantity'));
 
         self::assertSame(1, $this->stocks->updateBy(['product_id' => 1, 'store_id' => 2], ['quantity' => 9]));
-        self::assertSame([['quantity' => 9]], $read->rows(['quantity'], ['product_id' => 1, 'store_id' => 2]));
-        self::assertSame(3, (int) $read->queryBuilder('s', ['quantity >=' => 5])->select('COUNT(*)')->fetchOne());
+        self::assertSame([['quantity' => 9]], $read->where(['product_id' => 1, 'store_id' => 2])->rows(['quantity']));
+        self::assertSame(3, (int) $read->where(['quantity >=' => 5])->dbalQuery('s')->select('COUNT(*)')->fetchOne());
 
         self::assertSame(1, $this->stocks->deleteBy(['product_id' => 3, 'store_id' => 3]));
         self::assertSame(4, $read->count());
@@ -129,16 +99,16 @@ final class KeylessMappingTest extends TestCase
             self::fail('An operation by ID must be rejected without a primary key.');
         } catch (LogicException $exception) {
             self::assertSame($name . ' requires a primary key; mapping "stocks" has none.', $exception->getMessage());
-            self::assertSame([], $this->logger->queries);
+            self::assertSame([], $this->log->statements());
         }
     }
 
     public static function operationsById(): iterable
     {
-        yield 'find' => [static fn (Repository $stocks): mixed => $stocks->read()->find(1), 'find()'];
+        yield 'find' => [static fn (Repository $stocks): mixed => $stocks->find(1), 'find()'];
         // Not "not found": an ID no row could have does not hide a mapping that cannot answer
         yield 'find or fail' => [
-            static fn (Repository $stocks): mixed => $stocks->read()->findOrFail('007'),
+            static fn (Repository $stocks): mixed => $stocks->findOrFail('007'),
             'findOrFail()',
         ];
         yield 'update' => [static fn (Repository $stocks): mixed => $stocks->update(1, ['quantity' => 0]), 'update()'];
@@ -146,15 +116,15 @@ final class KeylessMappingTest extends TestCase
         yield 'restore' => [static fn (Repository $stocks): mixed => $stocks->restore(1), 'restore()'];
         yield 'purge' => [static fn (Repository $stocks): mixed => $stocks->purge(1), 'purge()'];
         yield 'insert returning an ID' => [
-            static fn (Repository $stocks): mixed => $stocks->insertGetId(['product_id' => 9, 'store_id' => 9]),
-            'insertGetId()',
+            static fn (Repository $stocks): mixed => $stocks->insertAndGetId(['product_id' => 9, 'store_id' => 9]),
+            'insertAndGetId()',
         ];
         yield 'row locks' => [static fn (Repository $stocks): mixed => $stocks->lockForUpdate([1]), 'lockForUpdate()'];
     }
 
     public function testPagesReadTheRequestedOrderAlone(): void
     {
-        $page = $this->stocks->read()->page(new PageRequest(1, 3, ['product_id' => 'DESC', 'store_id' => 'ASC']));
+        $page = $this->stocks->page(new PageRequest(1, 3, ['product_id' => 'DESC', 'store_id' => 'ASC']));
 
         self::assertSame([[3, 3], [2, 1], [1, 1]], array_map(
             static fn (object $stock): array => [$stock->product_id, $stock->store_id],
@@ -163,14 +133,14 @@ final class KeylessMappingTest extends TestCase
         self::assertSame(4, $page->total);
         self::assertStringContainsString(
             'ORDER BY "br_base"."product_id" DESC, "br_base"."store_id" ASC LIMIT 3',
-            $this->logger->queries[0],
+            $this->log->statements()[0],
         );
     }
 
     public function testPagesEndTheOrderWithThePageOrderKey(): void
     {
         $mapping = $this->stockMapping(['product_id', 'store_id']);
-        $read = (new Repository($this->connection, $mapping))->read();
+        $read = (new Repository($this->db, $mapping));
         $keys = static fn (array $stocks): array => array_map(
             static fn (object $stock): array => [$stock->product_id, $stock->store_id],
             $stocks,
@@ -185,11 +155,11 @@ final class KeylessMappingTest extends TestCase
         self::assertSame([4, 4], [$byStore->total, $unordered->total]);
         self::assertStringContainsString(
             'ORDER BY "br_base"."store_id" DESC, "br_base"."product_id" DESC LIMIT 3',
-            $this->logger->queries[0],
+            $this->log->statements()[0],
         );
         self::assertStringContainsString(
             'ORDER BY "br_base"."product_id" ASC, "br_base"."store_id" ASC LIMIT 2 OFFSET 2',
-            $this->logger->queries[2],
+            $this->log->statements()[2],
         );
     }
 
@@ -230,9 +200,9 @@ final class KeylessMappingTest extends TestCase
     {
         $operations = [
             'Keyset iteration requires an integer primary key.' => static fn (Repository $stocks): mixed
-                => $stocks->read()->iterateById(),
+                => $stocks->iterateById(),
             'Pages of mapping "stocks" need an order: it has neither a primary key nor a page order key.'
-                => static fn (Repository $stocks): mixed => $stocks->read()->page(new PageRequest(1, 2)),
+                => static fn (Repository $stocks): mixed => $stocks->page(new PageRequest(1, 2)),
             'Rows of a mapping without a primary key need at least one column.' => static fn (Repository $stocks): mixed
                 => $stocks->insertMany([[]]),
         ];
@@ -244,7 +214,7 @@ final class KeylessMappingTest extends TestCase
                 self::assertSame($message, $exception->getMessage());
             }
         }
-        self::assertSame([], $this->logger->queries);
+        self::assertSame([], $this->log->statements());
     }
 
     #[DataProvider('definitionsNeedingAnOwnerKey')]
@@ -267,7 +237,7 @@ final class KeylessMappingTest extends TestCase
     {
         $target = static fn (): Mapping => new Mapping('stores', ['id' => Types::INTEGER], self::object(...));
         yield 'translations' => [
-            ['translations' => new Translations('stock_translations', 'stock_id', ['label' => Types::STRING])],
+            ['translations' => new Translations('stock_translations', 'stock_id', ['label'])],
             'Translations require a primary key.',
         ];
         yield 'has one' => [
@@ -286,7 +256,7 @@ final class KeylessMappingTest extends TestCase
 
     public function testBelongsToTargetsRequireAPrimaryKeyBeforeSql(): void
     {
-        $products = new Repository($this->connection, new Mapping(
+        $products = new Repository($this->db, new Mapping(
             'products',
             ['id' => Types::INTEGER, 'code' => Types::STRING],
             self::object(...),
@@ -294,8 +264,8 @@ final class KeylessMappingTest extends TestCase
         ));
 
         $reads = [
-            static fn (): mixed => $products->with(['stock'])->findBy(),
-            static fn (): mixed => $products->read()->count(Filter::related('stock')),
+            static fn (): mixed => $products->with(['stock'])->all(),
+            static fn (): mixed => $products->where(Filter::related('stock'))->count(),
         ];
         foreach ($reads as $read) {
             try {
@@ -305,32 +275,30 @@ final class KeylessMappingTest extends TestCase
                 self::assertSame('BelongsTo and BelongsToMany targets require a primary key.', $exception->getMessage());
             }
         }
-        self::assertSame([], $this->logger->queries);
+        self::assertSame([], $this->log->statements());
     }
 
     public function testOwnersWithoutAPrimaryKeyLoadBelongsToByIntegerKeys(): void
     {
-        $stocks = $this->stocks->with(['store'])->findBy(orderBy: ['product_id' => 'ASC', 'store_id' => 'ASC']);
+        $stocks = $this->stocks->with(['store'])->all(orderBy: ['product_id' => 'ASC', 'store_id' => 'ASC']);
 
         self::assertSame(
             ['North', 'South', 'North', null],
             array_map(static fn (object $stock): ?string => $stock->store?->name, $stocks),
         );
-        self::assertCount(2, $this->logger->queries);
+        self::assertCount(2, $this->log->statements());
     }
 
     public function testOwnersWithoutAPrimaryKeyFilterByStringKeysButCannotLoadThem(): void
     {
-        $rows = $this->stocks->read()->rows(
-            ['product_id', 'store_id'],
-            Filter::related('currency', ['name' => 'Euro']),
-            ['product_id' => 'ASC'],
+        $rows = $this->stocks->where(Filter::related('currency', ['name' => 'Euro']))->rows(
+            ['product_id', 'store_id'], ['product_id' => 'ASC'],
         );
         self::assertSame([['product_id' => 1, 'store_id' => 1], ['product_id' => 3, 'store_id' => 3]], $rows);
 
-        $this->logger->queries = [];
+        $this->log->reset();
         try {
-            $this->stocks->with(['currency'])->findBy();
+            $this->stocks->with(['currency'])->all();
             self::fail('Loading by string keys must be rejected without an owner primary key.');
         } catch (LogicException $exception) {
             self::assertSame(
@@ -338,12 +306,12 @@ final class KeylessMappingTest extends TestCase
                 $exception->getMessage(),
             );
         }
-        self::assertSame([], $this->logger->queries);
+        self::assertSame([], $this->log->statements());
     }
 
     public function testKeyedOwnersLoadAndFilterTargetsWithoutAPrimaryKey(): void
     {
-        $products = new Repository($this->connection, new Mapping(
+        $products = new Repository($this->db, new Mapping(
             'products',
             ['id' => Types::INTEGER, 'code' => Types::STRING],
             self::object(...),
@@ -354,7 +322,7 @@ final class KeylessMappingTest extends TestCase
                 ['store_id' => 'ASC'],
             )],
         ));
-        $loaded = $products->with(['stocks.store'])->findBy(orderBy: ['id' => 'ASC']);
+        $loaded = $products->with(['stocks.store'])->all(orderBy: ['id' => 'ASC']);
         self::assertSame(
             [['North', 'South'], ['North'], [null]],
             array_map(
@@ -367,11 +335,11 @@ final class KeylessMappingTest extends TestCase
         );
         self::assertSame(
             [1, 2],
-            array_column($products->read()->rows(['id'], Filter::related('stocks', ['quantity >=' => 5])), 'id'),
+            array_column($products->where(Filter::related('stocks', ['quantity >=' => 5]))->rows(['id']), 'id'),
         );
 
         // String keys join their owners in SQL; every target row is kept although none has a key.
-        $currencies = new Repository($this->connection, new Mapping(
+        $currencies = new Repository($this->db, new Mapping(
             'currencies',
             ['code' => Types::STRING, 'name' => Types::STRING],
             self::object(...),
@@ -385,7 +353,7 @@ final class KeylessMappingTest extends TestCase
             )],
         ));
         $byCurrency = [];
-        foreach ($currencies->with(['stocks'])->findBy(orderBy: ['code' => 'ASC']) as $currency) {
+        foreach ($currencies->with(['stocks'])->all(orderBy: ['code' => 'ASC']) as $currency) {
             $byCurrency[$currency->code] = array_map(
                 static fn (object $stock): array => [$stock->product_id, $stock->store_id],
                 $currency->stocks,

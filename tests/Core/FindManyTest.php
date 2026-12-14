@@ -6,16 +6,12 @@ namespace Solo\Repository\Tests\Core;
 
 use Closure;
 use Doctrine\DBAL\ArrayParameterType;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
+use Solo\Repository\Database;
 use Solo\Repository\Load;
 use Solo\Repository\Mapping;
 use Solo\Repository\ReadQuery;
@@ -24,26 +20,20 @@ use Solo\Repository\Relations\BelongsToMany;
 use Solo\Repository\Relations\HasMany;
 use Solo\Repository\Relations\Relation;
 use Solo\Repository\Repository;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Tests\Fixtures\RecordsStatements;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
 use stdClass;
 use Throwable;
 
-final class FindManyTest extends TestCase
+final class FindManyTest extends SqliteTestCase
 {
     use RecordsStatements;
 
-    private Connection $connection;
-    private QueryLog $log;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        parent::setUp();
         foreach (
             [
                 'CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, deleted_at DATETIME)',
@@ -61,11 +51,11 @@ final class FindManyTest extends TestCase
         ) {
             $this->connection->executeStatement($sql);
         }
-        $this->seed('categories', ['id', 'name', 'deleted_at'], [
+        $this->seedRows('categories', ['id', 'name', 'deleted_at'], [
             [10, 'Tables', null], [20, 'Chairs', null], [30, 'Lamps', '2026-01-01 00:00:00'],
         ]);
         // Item 11 is soft-deleted; item 80 has no category and item 5 one that is soft-deleted.
-        $this->seed('items', ['id', 'category_id', 'sku', 'deleted_at', 'unmapped'], [
+        $this->seedRows('items', ['id', 'category_id', 'sku', 'deleted_at', 'unmapped'], [
             [-7, 10, 'sku--7', null, 'x'],
             [0, 20, 'sku-0', null, 'x'],
             [3, 10, 'sku-3', null, 'x'],
@@ -74,30 +64,25 @@ final class FindManyTest extends TestCase
             [20, 20, 'sku-20', null, 'x'],
             [80, null, 'sku-80', null, 'x'],
         ]);
-        $this->seed('item_translations', ['item_id', 'locale', 'name'], [
+        $this->seedRows('item_translations', ['item_id', 'locale', 'name'], [
             [-7, 'en', 'Minus seven'], [0, 'en', 'Zero'], [3, 'en', 'Three'], [3, 'uk', 'Try'],
             [11, 'en', 'Eleven'], [20, 'en', 'Twenty'], [20, 'uk', 'Dvadtsiat'], [80, 'en', 'Eighty'],
         ]);
-        $this->seed('notes', ['id', 'item_id', 'body'], [
+        $this->seedRows('notes', ['id', 'item_id', 'body'], [
             [1, 3, 'alpha'], [2, 3, 'bravo'], [3, 20, 'charlie'], [4, -7, 'delta'],
         ]);
-        $this->seed('tags', ['id', 'slug'], [[101, 'red'], [102, 'blue']]);
-        $this->seed('item_tags', ['item_id', 'tag_id'], [[3, 101], [3, 102], [20, 102]]);
-        $this->seed('codes', ['code', 'label'], [
+        $this->seedRows('tags', ['id', 'slug'], [[101, 'red'], [102, 'blue']]);
+        $this->seedRows('item_tags', ['item_id', 'tag_id'], [[3, 101], [3, 102], [20, 102]]);
+        $this->seedRows('codes', ['code', 'label'], [
             ['abc', 'word'], ['7', 'seven'], ['007', 'agent'], ['-3', 'negative'], ['1.5', 'decimal'],
         ]);
-        $this->seed('handles', ['handle', 'label'], [['Ada', 'first'], ['bob', 'second']]);
+        $this->seedRows('handles', ['handle', 'label'], [['Ada', 'first'], ['bob', 'second']]);
         $this->log->reset();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
     }
 
     public function testReturnsTheEntitiesByIdFromOneStatementOfTheMappedColumns(): void
     {
-        $found = $this->items()->read()->findMany([3, 20]);
+        $found = $this->items()->findMany([3, 20]);
 
         self::assertSame([3, 20], array_keys($found));
         self::assertSame(
@@ -124,7 +109,7 @@ final class FindManyTest extends TestCase
         });
 
         // 999 has no row, 11 a soft-deleted one; 3 is asked for three times, as an integer and as a string.
-        $found = $items->read()->findMany([3, 999, 3, 11, '3', 0]);
+        $found = $items->findMany([3, 999, 3, 11, '3', 0]);
 
         self::assertSame([0, 3], array_keys($found));
         self::assertSame(['sku-0', 'sku-3'], array_column($found, 'sku'));
@@ -134,7 +119,7 @@ final class FindManyTest extends TestCase
 
     public function testIdsWithoutAnyRowReturnNothingFromOneStatement(): void
     {
-        self::assertSame([], $this->items()->read()->findMany([998, 999, 11]));
+        self::assertSame([], $this->items()->findMany([998, 999, 11]));
         self::assertCount(1, $this->log->queries);
     }
 
@@ -142,7 +127,7 @@ final class FindManyTest extends TestCase
     #[DataProvider('unorderedIds')]
     public function testIntegerKeysComeInAscendingOrderWhateverTheOrderOfTheIds(array $ids, ?int $parameterLimit): void
     {
-        $found = $this->items($parameterLimit)->read()->findMany($ids);
+        $found = $this->items($parameterLimit)->findMany($ids);
 
         self::assertSame([-7, 0, 3, 20, 80], array_keys($found));
         self::assertSame(['sku--7', 'sku-0', 'sku-3', 'sku-20', 'sku-80'], array_column($found, 'sku'));
@@ -161,10 +146,13 @@ final class FindManyTest extends TestCase
 
     public function testAnEmptyListReturnsNothingWithoutSql(): void
     {
-        self::assertSame([], $this->items()->read()->findMany([]));
+        self::assertSame([], $this->items()->findMany([]));
         self::assertSame([], $this->items()->with(['category', 'notes'])->findMany([]));
         self::assertSame([], $this->items(translated: true)->withLocale('uk', 'en')->findMany([]));
         self::assertSame([], $this->items()->withVisibility(Visibility::All)->findMany([]));
+        $limited = $this->items(1, translated: true)->withLocale('uk', 'en');
+        self::assertSame([], $limited->findMany([]));
+        self::assertSame([], $limited->where(['id >' => 0])->findMany([]));
         self::assertSame([], $this->log->queries);
     }
 
@@ -211,7 +199,7 @@ final class FindManyTest extends TestCase
     public function testMoreIdsThanFitOneStatementAreReadInSeveralAndAllReturned(int $limit, int $statements): void
     {
         // Eight distinct IDs: six active rows, a soft-deleted one and one without a row.
-        $found = $this->items($limit)->read()->findMany([80, 3, 5, -7, 999, 20, 0, 11, 3]);
+        $found = $this->items($limit)->findMany([80, 3, 5, -7, 999, 20, 0, 11, 3]);
 
         self::assertSame([-7, 0, 3, 5, 20, 80], array_keys($found));
         self::assertSame(
@@ -239,7 +227,7 @@ final class FindManyTest extends TestCase
 
     public function testEachStatementOfASplitReadBindsAFullChunkOfKeys(): void
     {
-        $this->items(3)->read()->findMany([80, 3, 5, -7, 999, 20, 0, 11]);
+        $this->items(3)->findMany([80, 3, 5, -7, 999, 20, 0, 11]);
 
         self::assertSame([[-7, 0, 3], [5, 11, 20], [80, 999]], $this->boundValues());
         foreach ($this->log->statements() as $sql) {
@@ -252,7 +240,7 @@ final class FindManyTest extends TestCase
         $items = $this->items(3, translated: true);
 
         // The default locale takes one of the three parameters of a statement.
-        $found = $items->read()->findMany([20, 3, 0, 80, -7]);
+        $found = $items->findMany([20, 3, 0, 80, -7]);
         self::assertSame([-7, 0, 3, 20, 80], array_keys($found));
         self::assertSame([['en', -7, 0], ['en', 3, 20], ['en', 80]], $this->boundValues());
 
@@ -268,7 +256,7 @@ final class FindManyTest extends TestCase
         [$connection, $statements] = $this->recordingConnection(new PostgreSQLPlatform());
 
         // PostgreSQL takes 65535 parameters; the cap keeps the IN list one the planner still uses an index for.
-        $found = (new Repository($connection, self::itemMapping()))->read()->findMany(range(5001, 1, -1));
+        $found = (new Repository(Database::fromDbal($connection), self::itemMapping()))->findMany(range(5001, 1, -1));
 
         self::assertSame([], $found);
         self::assertSame([[range(1, 5000)], [[5001]]], array_column($statements->getArrayCopy(), 1));
@@ -286,7 +274,7 @@ final class FindManyTest extends TestCase
         ];
         [$connection, $statements] = $this->recordingConnection(new PostgreSQLPlatform(), $rows);
 
-        $found = (new Repository($connection, self::itemMapping(), 2))->forUpdate()->findMany([3, 1, 2]);
+        $found = (new Repository(Database::fromDbal($connection, parameterLimit: 2), self::itemMapping()))->forUpdate()->findMany([3, 1, 2]);
 
         self::assertSame([1 => 'a', 3 => 'c'], array_column($found, 'sku', 'id'));
         self::assertSame([[[1, 2]], [[3]]], array_column($statements->getArrayCopy(), 1));
@@ -380,9 +368,9 @@ final class FindManyTest extends TestCase
                 return (object) $row;
             },
         );
-        $items = new Repository($this->connection, self::itemMapping(relations: [
+        $items = new Repository(Database::fromDbal($this->connection, parameterLimit: 2), self::itemMapping(relations: [
             'category' => new BelongsTo(static fn(): Mapping => $categories, 'category_id', self::assign('category')),
-        ]), 2);
+        ]));
 
         // Two statements of two items each, and each statement has an item of either category.
         $found = $items->with(['category'])->findMany([-7, 0, 3, 20]);
@@ -452,7 +440,7 @@ final class FindManyTest extends TestCase
 
     public function testTheResultHoldsTheEntitiesTheAssignCallbackReturned(): void
     {
-        $items = new Repository($this->connection, self::itemMapping(relations: [
+        $items = new Repository($this->db, self::itemMapping(relations: [
             'notes' => new HasMany(
                 static fn(): Mapping => self::noteMapping(),
                 'item_id',
@@ -483,7 +471,7 @@ final class FindManyTest extends TestCase
             }
         });
 
-        $found = $items->read()->findMany([20, -7]);
+        $found = $items->findMany([20, -7]);
 
         self::assertSame([-7, 20], array_keys($found));
         self::assertSame('sku--7', $found[-7]->sku);
@@ -496,7 +484,7 @@ final class FindManyTest extends TestCase
 
         self::assertSame(
             [3 => 'Three', 80 => 'Eighty'],
-            array_column($items->read()->findMany([80, 3]), 'name', 'id'),
+            array_column($items->findMany([80, 3]), 'name', 'id'),
         );
         self::assertSame(
             [3 => 'Try', 80 => null],
@@ -511,9 +499,9 @@ final class FindManyTest extends TestCase
 
     public function testWithoutALocaleTranslatedFieldsAreNullAndNoTranslationIsJoined(): void
     {
-        $items = new Repository($this->connection, self::itemMapping(translated: true, defaultLocale: null));
+        $items = new Repository($this->db, self::itemMapping(translated: true, defaultLocale: null));
 
-        self::assertSame([3 => null, 80 => null], array_column($items->read()->findMany([80, 3]), 'name', 'id'));
+        self::assertSame([3 => null, 80 => null], array_column($items->findMany([80, 3]), 'name', 'id'));
         self::assertStringNotContainsString('item_translations', $this->log->queries[0]['sql']);
         self::assertSame([[3, 80]], $this->boundValues());
     }
@@ -538,7 +526,7 @@ final class FindManyTest extends TestCase
 
     public function testAStringKeyThatIsACanonicalIntegerIsAnIntegerArrayKey(): void
     {
-        $found = $this->codes()->read()->findMany(['abc', '7', '007', '-3', '1.5', 'missing']);
+        $found = $this->codes()->findMany(['abc', '7', '007', '-3', '1.5', 'missing']);
 
         // "7" and "-3" are integer keys, as PHP has it; "007" and "1.5" are not canonical integers.
         // The keys of one statement come in the order of the database: bytewise for this column.
@@ -555,7 +543,7 @@ final class FindManyTest extends TestCase
 
     public function testAnIntegerIdOfAStringKeyIsItsDecimalString(): void
     {
-        $found = $this->codes()->read()->findMany([7, '7', -3]);
+        $found = $this->codes()->findMany([7, '7', -3]);
 
         self::assertSame([-3, 7], array_keys($found));
         self::assertSame(['-3', '7'], array_column($found, 'code'));
@@ -568,7 +556,7 @@ final class FindManyTest extends TestCase
 
     public function testStringKeysBeyondOneStatementAreAllReturned(): void
     {
-        $found = $this->codes(2)->read()->findMany(['abc', '7', '007', '-3', '1.5', 'missing']);
+        $found = $this->codes(2)->findMany(['abc', '7', '007', '-3', '1.5', 'missing']);
 
         self::assertCount(3, $this->log->queries);
         foreach ($this->boundValues() as $values) {
@@ -586,9 +574,33 @@ final class FindManyTest extends TestCase
         }
     }
 
+    public function testRepeatedRowAcrossBatchesHydratesAndLoadsOnlyOnce(): void
+    {
+        $this->connection->executeStatement('ALTER TABLE handles ADD COLUMN category_id INTEGER DEFAULT 10');
+        $hydrations = 0;
+        $handles = new Repository(Database::fromDbal($this->connection, parameterLimit: 1), new Mapping(
+            table: 'handles',
+            columns: ['handle' => Types::STRING, 'category_id' => Types::INTEGER],
+            hydrate: static function (array $row) use (&$hydrations): object {
+                ++$hydrations;
+
+                return (object) $row;
+            },
+            primaryKey: 'handle',
+            generatedId: false,
+            relations: ['category' => self::itemMapping()->relation('category')],
+        ));
+
+        $found = $handles->with(['category'])->findMany(['ADA', 'ada']);
+
+        self::assertSame(['Ada'], array_keys($found));
+        self::assertSame('Tables', $found['Ada']->category->name);
+        self::assertSame(1, $hydrations);
+    }
+
     public function testAnEntryIsKeyedByTheKeyOfItsRowWhateverFormOfItTheCollationMatched(): void
     {
-        $handles = new Repository($this->connection, new Mapping(
+        $handles = new Repository($this->db, new Mapping(
             table: 'handles',
             columns: ['handle' => Types::STRING, 'label' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
@@ -597,7 +609,7 @@ final class FindManyTest extends TestCase
         ));
 
         // The column compares without case, so both spellings name the row stored as "Ada".
-        $found = $handles->read()->findMany(['ADA', 'ada', 'BOB']);
+        $found = $handles->findMany(['ADA', 'ada', 'BOB']);
 
         self::assertSame(['Ada', 'bob'], array_keys($found));
         self::assertSame('first', $found['Ada']->label);
@@ -611,7 +623,7 @@ final class FindManyTest extends TestCase
     ): void {
         $items = $this->items();
 
-        foreach ([$items->read(), $items->with(['category']), $items->withVisibility(Visibility::All)] as $read) {
+        foreach ([$items, $items->with(['category']), $items->withVisibility(Visibility::All)] as $read) {
             self::assertSame($message, self::rejection(static fn(): array => $read->findMany($ids)));
         }
         // The locking of rows by ID takes the same list and gives the same answer.
@@ -623,7 +635,7 @@ final class FindManyTest extends TestCase
         }
         // A list of one ID is rejected as find() rejects that ID.
         if (count($ids) === 1 && (is_int($ids[0] ?? null) || is_string($ids[0] ?? null))) {
-            self::assertSame($message, self::rejection(static fn(): ?object => $items->read()->find($ids[0])));
+            self::assertSame($message, self::rejection(static fn(): ?object => $items->find($ids[0])));
         }
         self::assertSame([], $this->log->queries);
     }
@@ -660,10 +672,10 @@ final class FindManyTest extends TestCase
     {
         $codes = $this->codes();
 
-        $message = self::rejection(static fn(): array => $codes->read()->findMany(['abc', '']));
+        $message = self::rejection(static fn(): array => $codes->findMany(['abc', '']));
 
         self::assertSame('A string primary key requires a non-empty ID.', $message);
-        self::assertSame($message, self::rejection(static fn(): ?object => $codes->read()->find('')));
+        self::assertSame($message, self::rejection(static fn(): ?object => $codes->find('')));
         self::assertSame([], $this->log->queries);
     }
 
@@ -671,7 +683,7 @@ final class FindManyTest extends TestCase
     #[DataProvider('readsThatCannotAnswer')]
     public function testAMappingWithoutAPrimaryKeyCannotFindMany(Closure $read, array $ids): void
     {
-        $items = new Repository($this->connection, self::itemMapping(primaryKey: null));
+        $items = new Repository($this->db, self::itemMapping(primaryKey: null));
 
         try {
             $read($items)->findMany($ids);
@@ -687,7 +699,7 @@ final class FindManyTest extends TestCase
     #[DataProvider('readsThatCannotAnswer')]
     public function testAMappingWithoutAHydratorCannotFindMany(Closure $read, array $ids): void
     {
-        $items = new Repository($this->connection, self::itemMapping(hydrate: false));
+        $items = new Repository($this->db, self::itemMapping(hydrate: false));
 
         try {
             $read($items)->findMany($ids);
@@ -704,9 +716,9 @@ final class FindManyTest extends TestCase
 
     public static function readsThatCannotAnswer(): iterable
     {
-        yield 'IDs' => [static fn(Repository $items): ReadQuery => $items->read(), [3, 20]];
-        yield 'no IDs' => [static fn(Repository $items): ReadQuery => $items->read(), []];
-        yield 'the shortcut of the repository' => [static fn(Repository $items): Repository => $items, [3]];
+        yield 'IDs' => [static fn(Repository $items): ReadQuery => $items, [3, 20]];
+        yield 'no IDs' => [static fn(Repository $items): ReadQuery => $items, []];
+        yield 'scoped read' => [static fn(Repository $items): ReadQuery => $items->where(['id' => 3]), [3]];
     }
 
     /** The message of the InvalidArgumentException the call must throw. */
@@ -736,35 +748,23 @@ final class FindManyTest extends TestCase
         );
     }
 
-    /**
-     * @param list<string> $columns
-     * @param list<list<mixed>> $rows
-     */
-    private function seed(string $table, array $columns, array $rows): void
-    {
-        foreach ($rows as $row) {
-            $this->connection->insert($table, array_combine($columns, $row));
-        }
-    }
-
     private function items(?int $parameterLimit = null, bool $translated = false, ?Closure $hydrate = null): Repository
     {
         return new Repository(
-            $this->connection,
+            Database::fromDbal($this->connection, parameterLimit: $parameterLimit),
             self::itemMapping(translated: $translated, hydrate: $hydrate),
-            $parameterLimit,
         );
     }
 
     private function codes(?int $parameterLimit = null): Repository
     {
-        return new Repository($this->connection, new Mapping(
+        return new Repository(Database::fromDbal($this->connection, parameterLimit: $parameterLimit), new Mapping(
             table: 'codes',
             columns: ['code' => Types::STRING, 'label' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
             primaryKey: 'code',
             generatedId: false,
-        ), $parameterLimit);
+        ));
     }
 
     /**
@@ -804,7 +804,7 @@ final class FindManyTest extends TestCase
             generatedId: $primaryKey !== null,
             softDeleteColumn: 'deleted_at',
             translations: $translated
-                ? new Translations('item_translations', 'item_id', ['name' => Types::STRING], $defaultLocale)
+                ? new Translations('item_translations', 'item_id', ['name'], $defaultLocale)
                 : null,
             relations: $relations ?? ($primaryKey === null ? [] : [
                 'category' => new BelongsTo(

@@ -7,6 +7,7 @@ namespace Solo\Repository\Tests\Fixtures;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Types\Types;
+use Solo\Repository\Database;
 use Solo\Repository\Like;
 use Solo\Repository\Mapping;
 use Solo\Repository\Repository;
@@ -76,8 +77,8 @@ final class CounterScenario
      */
     public static function run(Connection $connection, Mapping $mapping): array
     {
-        $counters = new Repository($connection, $mapping);
-        $read = $counters->read();
+        $counters = new Repository(Database::fromDbal($connection), $mapping);
+        $read = $counters;
         $values = static fn (?Counter $counter): ?array => $counter === null ? null : [
             $counter->id,
             $counter->small,
@@ -92,7 +93,7 @@ final class CounterScenario
         );
 
         $seen = [];
-        $seen['insert'] = $counters->insertGetId(
+        $seen['insert'] = $counters->insertAndGetId(
             array_combine(['id', 'small', 'medium', 'label', 'body', 'status'], self::first()),
         );
         $seen['insertMany'] = $counters->insertMany([
@@ -100,15 +101,15 @@ final class CounterScenario
             ['id' => 3, 'small' => '0', 'medium' => 123, 'label' => 'mid', 'body' => '', 'status' => 'open'],
         ]);
         $seen['find'] = $values($read->find(1));
-        $seen['findByString'] = $values($read->find('2'));
-        $seen['compare'] = $ids($read->findBy(['small >=' => '0', 'medium <' => 2147483647], ['id' => 'ASC']));
-        $seen['in'] = $ids($read->findBy(['medium IN' => [2147483647, '-2147483648']], ['id' => 'ASC']));
-        $seen['null'] = $ids($read->findBy(['body' => null]));
-        $seen['empty'] = $ids($read->findBy(['body' => ''], ['id' => 'ASC']));
-        $seen['like'] = $ids($read->findBy(['body LIKE' => Like::contains('éé')]));
-        $seen['rows'] = $read->rows(['id', 'small', 'medium', 'body'], [], ['small' => 'DESC']);
+        $seen['allString'] = $values($read->find('2'));
+        $seen['compare'] = $ids($read->where(['small >=' => '0', 'medium <' => 2147483647])->all(['id' => 'ASC']));
+        $seen['in'] = $ids($read->where(['medium IN' => [2147483647, '-2147483648']])->all(['id' => 'ASC']));
+        $seen['null'] = $ids($read->where(['body' => null])->all());
+        $seen['empty'] = $ids($read->where(['body' => ''])->all(['id' => 'ASC']));
+        $seen['like'] = $ids($read->where(['body LIKE' => Like::contains('éé')])->all());
+        $seen['rows'] = $read->rows(['id', 'small', 'medium', 'body'], ['small' => 'DESC']);
         $seen['aggregates'] = [
-            $read->count(['status' => 'open']),
+            $read->where(['status' => 'open'])->count(),
             $read->sum('small'),
             $read->sum('medium'),
             $read->min('medium'),
@@ -118,7 +119,7 @@ final class CounterScenario
         $seen['updateBy'] = $counters->updateBy(['medium <' => '0'], ['label' => 'negative']);
         $counters->upsert(['id' => 3], ['label' => 'upserted'], ['small' => 1, 'medium' => '1', 'status' => 'open']);
         $counters->upsert(['id' => 4], ['label' => 'inserted'], ['small' => '-1', 'medium' => -1, 'status' => 'closed']);
-        $seen['afterWrites'] = array_map($values, $read->findBy([], ['id' => 'ASC']));
+        $seen['afterWrites'] = array_map($values, $read->all(['id' => 'ASC']));
         $connection->transactional(static fn () => $counters->lockForUpdate([1, '3']));
         $seen['delete'] = $counters->delete('2');
         $seen['count'] = $read->count();

@@ -110,6 +110,8 @@ final class FieldValueAcceptTest extends TestCase
         yield 'smallint, beyond the PHP integer range' => [Types::SMALLINT, EnumValueNumeral::Beyond, self::INTEGER];
         yield 'bigint, word' => [Types::BIGINT, EnumValueNumeral::Word, self::INTEGER];
         yield 'bigint, leading zeros' => [Types::BIGINT, EnumValueNumeral::Padded, self::INTEGER];
+        yield 'binary, string-backed' => [Types::BINARY, ModelOrderStatus::Paid, 'a byte string'];
+        yield 'blob, int-backed' => [Types::BLOB, EnumValueLevel::One, 'a byte string'];
         yield 'decimal, word' => [Types::DECIMAL, ModelOrderStatus::Paid, self::DECIMAL];
         yield 'decimal, exponent' => [Types::DECIMAL, EnumValueNumeral::Exponent, self::DECIMAL];
         yield 'float, word' => [Types::FLOAT, EnumValueNumeral::Word, self::FLOAT];
@@ -150,8 +152,6 @@ final class FieldValueAcceptTest extends TestCase
             'date' => Types::DATE_IMMUTABLE,
             'time' => Types::TIME_IMMUTABLE,
             'date interval' => Types::DATEINTERVAL,
-            'binary' => Types::BINARY,
-            'blob' => Types::BLOB,
             'bcmath number' => Types::NUMBER,
             'custom type' => EnumValueCodeType::NAME,
             'name of no registered type' => 'repo_enum_value_unregistered',
@@ -213,6 +213,8 @@ final class FieldValueAcceptTest extends TestCase
         yield 'text' => [Types::TEXT, self::STRING];
         yield 'guid' => [Types::GUID, self::STRING];
         yield 'enum' => [Types::ENUM, self::ENUM];
+        yield 'binary' => [Types::BINARY, 'a byte string'];
+        yield 'blob' => [Types::BLOB, 'a byte string'];
         yield 'simple array' => [Types::SIMPLE_ARRAY, self::SIMPLE_ARRAY];
     }
 
@@ -227,7 +229,6 @@ final class FieldValueAcceptTest extends TestCase
     {
         yield 'json' => [Types::JSON];
         yield 'immutable datetime' => [Types::DATETIME_IMMUTABLE];
-        yield 'binary' => [Types::BINARY];
         yield 'custom type' => [EnumValueCodeType::NAME];
     }
 
@@ -268,20 +269,14 @@ final class FieldValueAcceptTest extends TestCase
         yield 'json false' => [Types::JSON, false];
         yield 'the same date' => [Types::DATETIME_IMMUTABLE, new DateTimeImmutable('2026-01-02 03:04:05')];
         yield 'a date string DBAL will refuse' => [Types::DATETIME_IMMUTABLE, '2026-01-01'];
+        yield 'empty blob' => [Types::BLOB, ''];
         yield 'binary string' => [Types::BINARY, "\x00\xff"];
         yield 'custom type value' => [EnumValueCodeType::NAME, 1.5];
     }
 
     #[DataProvider('valuesOutsideTheFormOfTheType')]
-    public function testAValueThatIsNoEnumIsValidatedAsAssertDoes(string $type, mixed $value, string $expected): void
+    public function testInvalidScalarsAreRejected(string $type, mixed $value, string $expected): void
     {
-        try {
-            FieldValue::assert('field', $type, $value);
-            self::fail('Expected assert() to reject the value.');
-        } catch (InvalidArgumentException $exception) {
-            self::assertSame('Field "field" requires ' . $expected . '.', $exception->getMessage());
-        }
-
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Field "field" requires ' . $expected . '.');
         FieldValue::accept('field', $type, $value);
@@ -306,14 +301,5 @@ final class FieldValueAcceptTest extends TestCase
         yield 'enum member index' => [Types::ENUM, 1, self::ENUM];
         yield 'enum false' => [Types::ENUM, false, self::ENUM];
         yield 'simple array string' => [Types::SIMPLE_ARRAY, 'a,b', self::SIMPLE_ARRAY];
-    }
-
-    public function testAssertItselfStillRejectsABackedCase(): void
-    {
-        // assert() checks a value as it is bound: only accept() knows a case by its backing value.
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Field "status" requires a string, an integer or a Stringable.');
-
-        FieldValue::assert('status', Types::STRING, ModelOrderStatus::Paid);
     }
 }

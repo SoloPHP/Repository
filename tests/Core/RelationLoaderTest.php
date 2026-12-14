@@ -5,14 +5,9 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use Closure;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
-use PHPUnit\Framework\TestCase;
-use Psr\Log\AbstractLogger;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
 use Solo\Repository\Load;
 use Solo\Repository\Mapping;
@@ -23,14 +18,11 @@ use Solo\Repository\Relations\HasOne;
 use Solo\Repository\Repository;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
-use Stringable;
 use UnexpectedValueException;
 use WeakReference;
 
-final class RelationLoaderTest extends TestCase
+final class RelationLoaderTest extends SqliteTestCase
 {
-    private Connection $connection;
-    private AbstractLogger $logger;
     private Mapping $categories;
     private Mapping $profiles;
     private Mapping $notes;
@@ -39,24 +31,7 @@ final class RelationLoaderTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->logger = new class extends AbstractLogger {
-            public array $queries = [];
-            public array $parameters = [];
-
-            public function log($level, string|Stringable $message, array $context = []): void
-            {
-                if (isset($context['sql'])) {
-                    $this->queries[] = $context['sql'];
-                    $this->parameters[] = $context['params'] ?? [];
-                }
-            }
-        };
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->logger)]);
-        $this->connection = DriverManager::getConnection(
-            ['driver' => 'pdo_sqlite', 'memory' => true],
-            $configuration,
-        );
+        parent::setUp();
         $schema = [
             'CREATE TABLE categories (id INTEGER PRIMARY KEY, parent_id INTEGER, deleted_at DATETIME)',
             'CREATE TABLE category_translations (category_id INTEGER, locale TEXT, name TEXT, '
@@ -143,15 +118,10 @@ final class RelationLoaderTest extends TestCase
             ],
             self::model(...),
             softDeleteColumn: 'deleted_at',
-            translations: new Translations('tag_translations', 'tag_id', ['name' => Types::STRING], 'en'),
+            translations: new Translations('tag_translations', 'tag_id', ['name'], 'en'),
         );
         $this->items = $this->itemRepository();
-        $this->resetLog();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
+        $this->log->reset();
     }
 
     public function testFourRelationKindsLoadInSixQueriesForPrivateImmutableModels(): void
@@ -160,10 +130,10 @@ final class RelationLoaderTest extends TestCase
             'category', 'profile',
             new Load('notes', orderBy: ['body' => 'ASC']),
             new Load('tags', orderBy: ['name' => 'ASC']),
-        ])->findBy(orderBy: ['id' => 'ASC']);
+        ])->all(orderBy: ['id' => 'ASC']);
 
         self::assertSame([1, 2, 3, 4], $this->ids($items));
-        self::assertCount(6, $this->logger->queries);
+        self::assertCount(6, $this->log->statements());
         self::assertSame(10, $items[0]->relation('category')->value('id'));
         self::assertSame('One', $items[0]->relation('profile')->value('label'));
         self::assertSame([22, 21], $this->ids($items[0]->relation('notes')));
@@ -179,12 +149,12 @@ final class RelationLoaderTest extends TestCase
 
     public function testCatalogHasFourQueriesWithSharedBelongsToTargets(): void
     {
-        $items = $this->items->with(['category', 'tags'])->findBy(['id IN' => [1, 2]], ['id' => 'ASC']);
+        $items = $this->items->with(['category', 'tags'])->where(['id IN' => [1, 2]])->all(['id' => 'ASC']);
 
-        self::assertCount(4, $this->logger->queries);
+        self::assertCount(4, $this->log->statements());
         self::assertSame(10, $items[0]->relation('category')->value('id'));
         self::assertSame($items[0]->relation('category'), $items[1]->relation('category'));
-        self::assertSame(['en', 10], array_values($this->logger->parameters[1]));
+        self::assertSame(['en', 10], array_values($this->log->queries[1]['params']));
     }
 
     public function testSharedIntegerBelongsToTargetIsFetchedAndHydratedOnce(): void
@@ -203,14 +173,14 @@ final class RelationLoaderTest extends TestCase
             'category' => new BelongsTo(static fn(): Mapping => $categories, 'category_id', self::assign('category')),
         ]);
 
-        $models = $items->with(['category'])->findBy(['id IN' => [1, 2, 3, 4]], ['id' => 'ASC']);
+        $models = $items->with(['category'])->where(['id IN' => [1, 2, 3, 4]])->all(['id' => 'ASC']);
 
         self::assertSame(1, $hydrations);
         self::assertSame($models[0]->relation('category'), $models[1]->relation('category'));
         self::assertNull($models[2]->relation('category'));
         self::assertNull($models[3]->relation('category'));
-        self::assertSame([10, 20], array_values($this->logger->parameters[1]));
-        self::assertStringNotContainsString('"items"', $this->logger->queries[1]);
+        self::assertSame([10, 20], array_values($this->log->queries[1]['params']));
+        self::assertStringNotContainsString('"items"', $this->log->statements()[1]);
     }
 
     public function testSharedStringBelongsToTargetIsJoinedButHydratedOnce(): void
@@ -233,7 +203,7 @@ final class RelationLoaderTest extends TestCase
             },
             generatedId: false,
         );
-        $owners = new Repository($this->connection, new Mapping(
+        $owners = new Repository($this->db, new Mapping(
             'case_owners',
             ['id' => Types::STRING, 'parent_id' => Types::STRING],
             self::model(...),
@@ -242,16 +212,16 @@ final class RelationLoaderTest extends TestCase
                 'parent' => new BelongsTo(static fn(): Mapping => $parents, 'parent_id', self::assign('parent')),
             ],
         ));
-        $this->resetLog();
+        $this->log->reset();
 
-        $models = $owners->with(['parent'])->findBy(orderBy: ['id' => 'ASC']);
+        $models = $owners->with(['parent'])->all(orderBy: ['id' => 'ASC']);
 
         self::assertSame(1, $hydrations);
         self::assertSame('parent-a', $models[0]->relation('parent')->value('id'));
         self::assertNull($models[1]->relation('parent'));
         self::assertSame($models[0]->relation('parent'), $models[2]->relation('parent'));
-        self::assertCount(2, $this->logger->queries);
-        self::assertStringContainsString('"case_owners"', $this->logger->queries[1]);
+        self::assertCount(2, $this->log->statements());
+        self::assertStringContainsString('"case_owners"', $this->log->statements()[1]);
     }
 
     public function testLoadFiltersCollectionsWithoutRemovingOwners(): void
@@ -259,7 +229,7 @@ final class RelationLoaderTest extends TestCase
         $items = $this->items->with([
             new Load('notes', criteria: ['enabled' => true], orderBy: ['body' => 'ASC']),
             new Load('tags', criteria: ['enabled' => false]),
-        ])->findBy(orderBy: ['id' => 'ASC']);
+        ])->all(orderBy: ['id' => 'ASC']);
 
         self::assertSame([1, 2, 3, 4], $this->ids($items));
         self::assertSame([22], $this->ids($items[0]->relation('notes')));
@@ -270,9 +240,10 @@ final class RelationLoaderTest extends TestCase
 
     public function testRelatedPredicateDoesNotRestrictLoadedCollection(): void
     {
-        $items = $this->items->with([new Load('tags', orderBy: ['id' => 'ASC'])])->findBy(
-            Filter::related('tags', ['slug' => 'first']),
-        );
+        $items = $this->items
+            ->with([new Load('tags', orderBy: ['id' => 'ASC'])])
+            ->where(Filter::related('tags', ['slug' => 'first']))
+            ->all();
 
         self::assertSame([1], $this->ids($items));
         self::assertSame([101, 102, 103], $this->ids($items[0]->relation('tags')));
@@ -287,7 +258,7 @@ final class RelationLoaderTest extends TestCase
         $visible = $this->items->with([
             new Load('category', visibility: Visibility::All),
             new Load('tags', visibility: Visibility::Deleted),
-        ])->findBy(['id IN' => [1, 3]], ['id' => 'ASC']);
+        ])->where(['id IN' => [1, 3]])->all(['id' => 'ASC']);
         self::assertSame([104], $this->ids($visible[0]->relation('tags')));
         self::assertSame(20, $visible[1]->relation('category')->value('id'));
         self::assertSame([], $visible[1]->relation('tags'));
@@ -300,7 +271,7 @@ final class RelationLoaderTest extends TestCase
         self::assertSame('Item 1 EN', $item->value('name'));
         self::assertSame('Category EN', $item->relation('category')->value('name'));
         self::assertSame('Parent EN', $item->relation('category')->relation('parent')->value('name'));
-        self::assertCount(3, $this->logger->queries);
+        self::assertCount(3, $this->log->statements());
     }
 
     public function testFirstTranslatedEntityDefinesDefaultBelowAnUntranslatedRoot(): void
@@ -321,10 +292,10 @@ final class RelationLoaderTest extends TestCase
         $items = $this->itemRepository(translated: false, relations: [
             'category' => new BelongsTo(static fn(): Mapping => $categories, 'category_id', self::assign('category')),
         ]);
-        $this->resetLog();
+        $this->log->reset();
 
         self::assertNull($items->with(['category'])->find(1)->relation('category')->value('name'));
-        self::assertStringNotContainsString('category_translations', implode(' ', $this->logger->queries));
+        self::assertStringNotContainsString('category_translations', implode(' ', $this->log->statements()));
         self::assertSame(
             'Category EN',
             $items->withLocale('en')->with(['category'])->find(1)->relation('category')->value('name'),
@@ -335,7 +306,7 @@ final class RelationLoaderTest extends TestCase
     {
         $items = $this->items->withLocale('uk', 'en')->with([
             new Load('tags', criteria: ['name IN' => ['Zulu', 'Beta UK']], orderBy: ['name' => 'ASC']),
-        ])->findBy(['id IN' => [1, 2, 3]], ['id' => 'ASC']);
+        ])->where(['id IN' => [1, 2, 3]])->all(['id' => 'ASC']);
 
         self::assertSame([102, 101], $this->ids($items[0]->relation('tags')));
         self::assertSame('Zulu', $items[0]->relation('tags')[1]->value('name'));
@@ -387,38 +358,38 @@ final class RelationLoaderTest extends TestCase
         $items = $this->itemRepository(relations: [
             'notes' => new HasMany(static fn(): Mapping => $notes, 'item_id', self::assign('notes'), ['missing' => 'ASC']),
         ]);
-        $this->resetLog();
+        $this->log->reset();
 
         $this->expectException(InvalidArgumentException::class);
         try {
             $items->with(['notes'])->find(1);
         } finally {
-            self::assertSame([], $this->logger->queries);
+            self::assertSame([], $this->log->statements());
         }
     }
 
     public function testRootLimitIsAppliedBeforeCollections(): void
     {
-        $items = $this->items->with(['notes', 'tags'])->findBy(orderBy: ['id' => 'ASC'], limit: 1);
+        $items = $this->items->with(['notes', 'tags'])->all(orderBy: ['id' => 'ASC'], limit: 1);
 
         self::assertSame([1], $this->ids($items));
         self::assertCount(2, $items[0]->relation('notes'));
         self::assertCount(3, $items[0]->relation('tags'));
-        self::assertCount(4, $this->logger->queries);
-        self::assertStringContainsString('LIMIT 1', $this->logger->queries[0]);
-        self::assertStringNotContainsString('LIMIT', $this->logger->queries[3]);
+        self::assertCount(4, $this->log->statements());
+        self::assertStringContainsString('LIMIT 1', $this->log->statements()[0]);
+        self::assertStringNotContainsString('LIMIT', $this->log->statements()[3]);
     }
 
     public function testEmptyOwnersAndEmptyMembershipDoNotLoadUnneededTargets(): void
     {
-        self::assertSame([], $this->items->with(['category.parent', 'tags'])->findBy(['id' => 999]));
-        self::assertCount(1, $this->logger->queries);
-        $this->resetLog();
+        self::assertSame([], $this->items->with(['category.parent', 'tags'])->where(['id' => 999])->all());
+        self::assertCount(1, $this->log->statements());
+        $this->log->reset();
 
         $item = $this->items->with(['category', 'tags'])->find(4);
         self::assertNull($item->relation('category'));
         self::assertSame([], $item->relation('tags'));
-        self::assertCount(2, $this->logger->queries);
+        self::assertCount(2, $this->log->statements());
     }
 
     public function testWithBranchesAreReusableAndScalarReadsIgnoreIncludes(): void
@@ -428,31 +399,31 @@ final class RelationLoaderTest extends TestCase
         self::assertTrue($full->find(1)->loaded('tags'));
         self::assertFalse($bare->find(1)->loaded('tags'));
         self::assertTrue($full->find(1)->loaded('tags'));
-        $this->resetLog();
+        $this->log->reset();
 
         self::assertSame(4, $full->count());
-        self::assertTrue($full->exists(['id' => 1]));
-        self::assertCount(2, $this->logger->queries);
-        self::assertStringNotContainsString('item_tags', implode(' ', $this->logger->queries));
-        $this->resetLog();
+        self::assertTrue($full->where(['id' => 1])->exists());
+        self::assertCount(2, $this->log->statements());
+        self::assertStringNotContainsString('item_tags', implode(' ', $this->log->statements()));
+        $this->log->reset();
         try {
             $full->rows(['id']);
             self::fail('Rows cannot include object relations.');
         } catch (InvalidArgumentException) {
-            self::assertSame([], $this->logger->queries);
+            self::assertSame([], $this->log->statements());
         }
     }
 
     public function testZeroLimitStillValidatesLoadsWithoutSql(): void
     {
-        self::assertSame([], $this->items->with(['category.parent', 'tags'])->findBy(limit: 0));
-        self::assertSame([], $this->logger->queries);
+        self::assertSame([], $this->items->with(['category.parent', 'tags'])->all(limit: 0));
+        self::assertSame([], $this->log->statements());
 
         $this->expectException(InvalidArgumentException::class);
         try {
-            $this->items->with(['category.missing'])->findBy(limit: 0);
+            $this->items->with(['category.missing'])->all(limit: 0);
         } finally {
-            self::assertSame([], $this->logger->queries);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -469,7 +440,7 @@ final class RelationLoaderTest extends TestCase
                 $this->items->with($load)->find(999);
                 self::fail('All relation paths and settings must be validated before reading owners.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->logger->queries);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
@@ -535,7 +506,7 @@ final class RelationLoaderTest extends TestCase
         }
 
         self::assertSame([1, 2, 3, 4], $ids);
-        self::assertCount(9, $this->logger->queries);
+        self::assertCount(9, $this->log->statements());
     }
 
     public function testLargeOwnerBatchesReserveLoadCriteriaParameters(): void
@@ -545,18 +516,17 @@ final class RelationLoaderTest extends TestCase
         }
         $this->connection->insert('notes', ['id' => 1000, 'item_id' => 1000, 'body' => 'first', 'enabled' => 1]);
         $this->connection->insert('notes', ['id' => 1901, 'item_id' => 1901, 'body' => 'last', 'enabled' => 1]);
-        $this->resetLog();
+        $this->log->reset();
 
-        $items = $this->items->with([new Load('notes', ['enabled' => true])])->findBy(
-            ['id >=' => 1000],
+        $items = $this->items->with([new Load('notes', ['enabled' => true])])->where(['id >=' => 1000])->all(
             ['id' => 'ASC'],
         );
         self::assertCount(902, $items);
         self::assertSame([1000], $this->ids($items[0]->relation('notes')));
         self::assertSame([1901], $this->ids($items[901]->relation('notes')));
-        self::assertCount(3, $this->logger->queries);
-        self::assertCount(900, $this->logger->parameters[1]);
-        self::assertCount(4, $this->logger->parameters[2]);
+        self::assertCount(3, $this->log->statements());
+        self::assertCount(900, $this->log->queries[1]['params']);
+        self::assertCount(4, $this->log->queries[2]['params']);
     }
 
     public function testEveryJoinedStringKeyBatchBindsOnlyItsOwnOwners(): void
@@ -573,7 +543,7 @@ final class RelationLoaderTest extends TestCase
             self::model(...),
             generatedId: false,
         );
-        $owners = new Repository($this->connection, new Mapping(
+        $owners = new Repository(Database::fromDbal($this->connection, parameterLimit: 2), new Mapping(
             'batch_owners',
             ['id' => Types::STRING],
             self::model(...),
@@ -581,19 +551,19 @@ final class RelationLoaderTest extends TestCase
             relations: [
                 'children' => new HasMany(static fn(): Mapping => $children, 'owner_id', self::assign('children')),
             ],
-        ), parameterLimit: 2);
-        $this->resetLog();
+        ));
+        $this->log->reset();
 
-        $items = $owners->with(['children'])->findBy(orderBy: ['id' => 'ASC']);
+        $items = $owners->with(['children'])->all(orderBy: ['id' => 'ASC']);
 
         self::assertSame(
             [['a-child'], ['b-child'], ['c-child']],
             array_map(fn(object $item): array => $this->ids($item->relation('children')), $items),
         );
         // Each batch clones the prepared read, so no batch carries the keys of another.
-        self::assertCount(3, $this->logger->queries);
-        self::assertCount(2, $this->logger->parameters[1]);
-        self::assertCount(1, $this->logger->parameters[2]);
+        self::assertCount(3, $this->log->statements());
+        self::assertCount(2, $this->log->queries[1]['params']);
+        self::assertCount(1, $this->log->queries[2]['params']);
     }
 
     public function testManyToManyFanoutBeyondParameterLimitKeepsGlobalCollectionOrder(): void
@@ -605,13 +575,13 @@ final class RelationLoaderTest extends TestCase
             ]);
             $this->connection->insert('item_tags', ['item_id' => 4, 'tag_id' => $id]);
         }
-        $this->resetLog();
+        $this->log->reset();
 
         $item = $this->items->with([new Load('tags', orderBy: ['name' => 'ASC'])])->find(4);
         self::assertSame(range(1904, 1000), $this->ids($item->relation('tags')));
-        self::assertCount(3, $this->logger->queries);
-        self::assertCount(2, $this->logger->parameters[2]);
-        self::assertStringContainsString('EXISTS', $this->logger->queries[2]);
+        self::assertCount(3, $this->log->statements());
+        self::assertCount(2, $this->log->queries[2]['params']);
+        self::assertStringContainsString('EXISTS', $this->log->statements()[2]);
     }
 
     public function testLocaleParametersLeaveSpaceForRelationKeysBeforeOwnerSql(): void
@@ -621,8 +591,8 @@ final class RelationLoaderTest extends TestCase
         ]);
         $item = $query->find(1);
         self::assertCount(3, $item->relation('tags'));
-        self::assertCount(900, $this->logger->parameters[2]);
-        $this->resetLog();
+        self::assertCount(900, $this->log->queries[2]['params']);
+        $this->log->reset();
 
         $this->expectException(InvalidArgumentException::class);
         try {
@@ -630,7 +600,7 @@ final class RelationLoaderTest extends TestCase
                 new Load('tags', ['id IN' => range(1, 898)]),
             ])->find(1);
         } finally {
-            self::assertSame([], $this->logger->queries);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -646,7 +616,7 @@ final class RelationLoaderTest extends TestCase
             self::model(...),
             generatedId: false,
         );
-        $owners = new Repository($this->connection, new Mapping(
+        $owners = new Repository($this->db, new Mapping(
             'text_owners',
             ['id' => Types::STRING],
             self::model(...),
@@ -658,7 +628,7 @@ final class RelationLoaderTest extends TestCase
             )],
         ));
 
-        $models = $owners->with(['children'])->findBy(orderBy: ['id' => 'ASC']);
+        $models = $owners->with(['children'])->all(orderBy: ['id' => 'ASC']);
         self::assertSame(['0', '01', '1'], $this->ids($models));
         self::assertSame([], $models[0]->relation('children'));
         self::assertSame(['a'], $this->ids($models[1]->relation('children')));
@@ -695,7 +665,7 @@ final class RelationLoaderTest extends TestCase
             self::model(...),
             generatedId: false,
         );
-        $owners = new Repository($this->connection, new Mapping(
+        $owners = new Repository($this->db, new Mapping(
             'case_owners',
             ['id' => Types::STRING, 'parent_id' => Types::STRING],
             self::model(...),
@@ -713,7 +683,7 @@ final class RelationLoaderTest extends TestCase
                 ),
             ],
         ));
-        $this->resetLog();
+        $this->log->reset();
 
         $item = $owners->with(['parent', 'one', 'many', 'linked'])->find('OWNER-A');
         self::assertNotNull($item->relation('parent'));
@@ -721,7 +691,7 @@ final class RelationLoaderTest extends TestCase
         self::assertSame('child-a', $item->relation('one')->value('id'));
         self::assertSame(['child-a'], $this->ids($item->relation('many')));
         self::assertSame(['child-a'], $this->ids($item->relation('linked')));
-        self::assertCount(6, $this->logger->queries);
+        self::assertCount(6, $this->log->statements());
     }
 
     public function testInternalOwnerKeyDoesNotOverwriteMappedOrTranslatedFields(): void
@@ -751,11 +721,11 @@ final class RelationLoaderTest extends TestCase
             translations: new Translations(
                 'text_profile_translations',
                 'profile_id',
-                ['br_owner_id_' => Types::STRING],
+                ['br_owner_id_'],
                 'en',
             ),
         );
-        $owners = new Repository($this->connection, new Mapping(
+        $owners = new Repository($this->db, new Mapping(
             'text_owners',
             ['id' => Types::STRING],
             self::model(...),
@@ -775,7 +745,7 @@ final class RelationLoaderTest extends TestCase
         ?array $relations = null,
         ?Closure $hydrate = null,
     ): Repository {
-        return new Repository($this->connection, new Mapping(
+        return new Repository(Database::fromDbal($this->connection, parameterLimit: 900), new Mapping(
             'items',
             [
                 'id' => Types::INTEGER, 'category_id' => Types::INTEGER,
@@ -784,7 +754,7 @@ final class RelationLoaderTest extends TestCase
             $hydrate ?? self::model(...),
             softDeleteColumn: 'deleted_at',
             translations: $translated
-                ? new Translations('item_translations', 'item_id', ['name' => Types::STRING], 'en')
+                ? new Translations('item_translations', 'item_id', ['name'], 'en')
                 : null,
             relations: $relations ?? [
                 'category' => new BelongsTo(
@@ -802,7 +772,7 @@ final class RelationLoaderTest extends TestCase
                     self::assign('tags'),
                 ),
             ],
-        ), parameterLimit: 900);
+        ));
     }
 
     private function categoryMapping(array $relations = [], ?string $defaultLocale = 'en'): Mapping
@@ -815,7 +785,7 @@ final class RelationLoaderTest extends TestCase
             translations: new Translations(
                 'category_translations',
                 'category_id',
-                ['name' => Types::STRING],
+                ['name'],
                 $defaultLocale,
             ),
             relations: $relations,
@@ -863,11 +833,5 @@ final class RelationLoaderTest extends TestCase
     private function ids(array $models): array
     {
         return array_map(static fn(object $model): int|string => $model->value('id'), $models);
-    }
-
-    private function resetLog(): void
-    {
-        $this->logger->queries = [];
-        $this->logger->parameters = [];
     }
 }

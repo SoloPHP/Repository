@@ -6,7 +6,7 @@ namespace Solo\Repository\Tests\Core\Fixtures;
 
 use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\DriverManager;
-use Solo\Repository\Internal\Database;
+use Solo\Repository\Database;
 use Solo\Repository\Internal\RowMapper;
 use Solo\Repository\Mapping;
 
@@ -22,6 +22,6 @@ final class SqliteRowMapper
     {
         $connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
 
-        return new RowMapper($mapping, new Database($connection));
+        return new RowMapper($mapping, Database::fromDbal($connection)->sql);
     }
 }

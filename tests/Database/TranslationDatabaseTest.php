@@ -8,10 +8,11 @@ use Doctrine\DBAL\Exception\ForeignKeyConstraintViolationException;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Types\Types;
 use RuntimeException;
+use Solo\Repository\DatabaseException;
 use Solo\Repository\Mapping;
 use Solo\Repository\Repository;
-use Solo\Repository\Translations;
 use Solo\Repository\TranslationStore;
+use Solo\Repository\Translations;
 
 final class TranslationDatabaseTest extends DatabaseTestCase
 {
@@ -50,7 +51,7 @@ final class TranslationDatabaseTest extends DatabaseTestCase
         );
         $this->createSchema($schema);
 
-        $this->repository = new Repository($this->connection, new Mapping(
+        $this->repository = new Repository($this->db, new Mapping(
             table: 'repo_translation_products',
             columns: ['id' => Types::INTEGER, 'sku' => Types::STRING, 'deleted_at' => Types::DATETIME_IMMUTABLE],
             hydrate: static fn(array $row): object => (object) $row,
@@ -58,14 +59,14 @@ final class TranslationDatabaseTest extends DatabaseTestCase
             translations: new Translations(
                 table: 'repo_product_translations',
                 foreignKey: 'product_id',
-                columns: ['name' => Types::STRING, 'description' => Types::TEXT],
+                columns: ['name', 'description'],
                 defaultLocale: 'en',
             ),
         ));
         $this->store = $this->repository->translations();
-        $this->firstId = $this->repository->insertGetId(['sku' => 'first']);
-        $this->secondId = $this->repository->insertGetId(['sku' => 'second']);
-        $this->thirdId = $this->repository->insertGetId(['sku' => 'third']);
+        $this->firstId = $this->repository->insertAndGetId(['sku' => 'first']);
+        $this->secondId = $this->repository->insertAndGetId(['sku' => 'second']);
+        $this->thirdId = $this->repository->insertAndGetId(['sku' => 'third']);
         $this->log->reset();
     }
 
@@ -115,22 +116,22 @@ final class TranslationDatabaseTest extends DatabaseTestCase
         $this->store->save($this->thirdId, 'en', ['name' => 'Alpha']);
         $this->store->save($this->thirdId, 'uk', ['name' => 'Charlie']);
 
-        $default = $this->repository->read();
+        $default = $this->repository;
         $localized = $default->withLocale('uk', fallback: 'en');
         self::assertSame('Charlie', $default->find($this->firstId)->name);
         self::assertSame('Alpha', $localized->find($this->firstId)->name);
         self::assertSame('English first', $localized->find($this->firstId)->description);
         self::assertSame([
             ['id' => $this->secondId, 'name' => 'Bravo', 'description' => 'Ukrainian second'],
-        ], $localized->rows(['id', 'name', 'description'], ['name' => 'Bravo']));
+        ], $localized->where(['name' => 'Bravo'])->rows(['id', 'name', 'description']));
         self::assertSame(
             [$this->firstId, $this->secondId, $this->thirdId],
             array_column($localized->rows(['id'], orderBy: ['name' => 'ASC', 'id' => 'ASC']), 'id'),
         );
-        self::assertSame(1, $localized->count(['name' => 'Bravo']));
-        self::assertTrue($localized->exists(['name' => 'Bravo', 'description' => 'Ukrainian second']));
-        self::assertFalse($localized->exists(['name' => 'Bravo', 'description' => 'English second']));
-        self::assertSame('Charlie', $this->repository->read()->find($this->firstId)->name);
+        self::assertSame(1, $localized->where(['name' => 'Bravo'])->count());
+        self::assertTrue($localized->where(['name' => 'Bravo', 'description' => 'Ukrainian second'])->exists());
+        self::assertFalse($localized->where(['name' => 'Bravo', 'description' => 'English second'])->exists());
+        self::assertSame('Charlie', $this->repository->find($this->firstId)->name);
     }
 
     public function testFallbackPreservesEmptyAndZeroStringsAndOnlyReplacesNullPerField(): void
@@ -141,7 +142,7 @@ final class TranslationDatabaseTest extends DatabaseTestCase
 
         self::assertSame('', $localized->find($this->firstId)->name);
         self::assertSame('Base description', $localized->find($this->firstId)->description);
-        self::assertTrue($localized->exists(['id' => $this->firstId, 'name' => '']));
+        self::assertTrue($localized->where(['id' => $this->firstId, 'name' => ''])->exists());
         $this->store->save($this->firstId, 'uk', ['name' => '0']);
         self::assertSame('0', $localized->find($this->firstId)->name);
         $this->store->save($this->firstId, 'uk', ['name' => null]);
@@ -150,9 +151,8 @@ final class TranslationDatabaseTest extends DatabaseTestCase
         self::assertNull($this->store->get($this->firstId, 'fr'));
         self::assertSame([
             ['name' => null, 'description' => null],
-        ], $this->repository->withLocale('fr', fallback: 'de')->rows(
+        ], $this->repository->withLocale('fr', fallback: 'de')->where(['id' => $this->firstId])->rows(
             ['name', 'description'],
-            ['id' => $this->firstId],
         ));
     }
 
@@ -172,7 +172,7 @@ final class TranslationDatabaseTest extends DatabaseTestCase
             self::assertSame('abort translation transaction', $exception->getMessage());
         }
 
-        self::assertSame('first', $this->repository->read()->find($this->firstId)->sku);
+        self::assertSame('first', $this->repository->find($this->firstId)->sku);
         self::assertSame(['name' => 'Original', 'description' => null], $this->store->get($this->firstId, 'en'));
         self::assertNull($this->store->get($this->firstId, 'uk'));
         self::assertFalse($this->connection->isTransactionActive());
@@ -189,7 +189,8 @@ final class TranslationDatabaseTest extends DatabaseTestCase
                 $this->store->save($missingId, 'en', ['name' => 'Missing owner']);
             });
             self::fail('Expected a foreign key violation.');
-        } catch (ForeignKeyConstraintViolationException) {
+        } catch (DatabaseException $error) {
+            self::assertInstanceOf(ForeignKeyConstraintViolationException::class, $error->getPrevious());
             self::assertFalse($this->connection->isTransactionActive());
             self::assertNull($this->store->get($this->firstId, 'uk'));
             self::assertNull($this->store->get($missingId, 'en'));
@@ -205,7 +206,7 @@ final class TranslationDatabaseTest extends DatabaseTestCase
         self::assertSame(1, $this->repository->delete($this->firstId));
         $this->store->save($this->firstId, 'en', ['name' => 'Edited while deleted']);
 
-        self::assertNull($this->repository->read()->find($this->firstId));
+        self::assertNull($this->repository->find($this->firstId));
         self::assertSame(1, $this->store->delete($this->firstId, 'uk'));
         self::assertSame(0, $this->store->delete($this->firstId, 'uk'));
         self::assertNull($this->store->get($this->firstId, 'uk'));

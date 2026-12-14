@@ -2,7 +2,7 @@
 
 Solo Repository maps tables to ordinary PHP objects and provides reusable reads,
 explicit writes, translations, and batch-loaded relations. Define a `Mapping`,
-compose a `Repository` with a DBAL `Connection`, and read through it, or through
+compose a `Repository` with a `Solo\Repository\Database`, and read through it, or through
 a `ReadQuery` when a read needs other settings. Models can be mutable or immutable.
 
 ## Install
@@ -14,14 +14,26 @@ matrix covers SQLite, MySQL 8.4, MariaDB 12.3, and PostgreSQL 17.
 composer require solophp/repository
 ```
 
+## Connect once
+
+```php
+use Solo\Repository\Database;
+
+$db = Database::connect(['driver' => 'sqlite', 'path' => __DIR__ . '/catalog.sqlite']);
+```
+
+Use the same `Database` for every repository that participates in a transaction.
+If your framework supplies a connection, use `Database::fromDbal($connection)`.
+See [connection options and SQL](./api.md#database).
+
 ## Map an existing table
 
-Assume the application has injected `$db`, a `Doctrine\DBAL\Connection`, and
+Assume the application has injected `$db`, a `Solo\Repository\Database`, and
 created a `products` table with an integer generated primary key, `sku`, and
 `price`:
 
 ```php
-use Doctrine\DBAL\Types\Types;
+use Solo\Repository\Type;
 use Solo\Repository\Mapping;
 use Solo\Repository\Repository;
 
@@ -36,7 +48,7 @@ final readonly class Product
 $products = new Repository($db, Mapping::of(
     Product::class,
     table: 'products',
-    types: ['price' => Types::DECIMAL],
+    types: ['price' => Type::Decimal],
 ));
 ```
 
@@ -53,7 +65,7 @@ hydrator of its own:
 ```php
 $products = new Repository($db, new Mapping(
     table: 'products',
-    columns: ['id' => Types::INTEGER, 'sku' => Types::STRING, 'price' => Types::DECIMAL],
+    columns: ['id' => Type::Integer, 'sku' => Type::String, 'price' => Type::Decimal],
     hydrate: static fn(array $row): Product => new Product($row['id'], $row['sku'], $row['price']),
 ));
 ```
@@ -61,30 +73,29 @@ $products = new Repository($db, new Mapping(
 ## Write explicitly
 
 ```php
-$id = $products->insertGetId(['sku' => 'CHAIR', 'price' => '49.90']);
+$id = $products->insertAndGetId(['sku' => 'CHAIR', 'price' => '49.90']);
 $affected = $products->update($id, ['price' => '59.90']);
 $product = $products->find($id); // Read explicitly when you need a model.
 ```
 
 `insert`, `insertMany`, `update`, and deletion methods return affected rows.
-`insertGetId` returns the primary key. Missing records return `null` from `find`
-and `findOneBy`; `update` does not throw solely because no record matched.
+`insertAndGetId` returns the primary key. Missing records return `null` from `find`
+and `first`; `update` does not throw solely because no record matched.
 
-Two writes are named for returning the model, each a write and a read of the row
-by its ID:
+When you need the stored model, use one of these transactional operations.
 
 ```php
-$product = $products->create(['sku' => 'TABLE', 'price' => '199.90']);
-$product = $products->updateOrFail($product->id, ['price' => '179.90']);
+$product = $products->insertAndFetch(['sku' => 'TABLE', 'price' => '199.90']);
+$product = $products->updateAndFetch($product->id, ['price' => '179.90']);
 ```
 
-`create()` returns the new row as the table stores it, with its generated ID and
-column defaults. `updateOrFail()` returns the active row after the update and
+`insertAndFetch()` returns the new row as the table stores it, with its generated ID and
+column defaults. `updateAndFetch()` returns the active row after the update and
 throws `RecordNotFoundException` when no active row has the ID.
 
-For an ID from outside, such as a route parameter, `findOrFail()` throws
-`RecordNotFoundException` instead, also for an ID the type of the key rejects, such as
-`"007"` for an integer key.
+`findOrFail()` throws `RecordNotFoundException` when no visible row matches.
+An invalid ID such as `"007"` for an integer key raises `InvalidArgumentException`
+in `find()`, `findOrFail()` and `updateAndFetch()`.
 
 ## Read, filter, and paginate
 
@@ -93,29 +104,37 @@ use Solo\Repository\Filter;
 use Solo\Repository\Like;
 use Solo\Repository\PageRequest;
 
-$page = $products->page(
+$page = $products->where(Filter::any(['price >=' => '100.00'], ['sku IN' => ['CHAIR', 'TABLE']]))->page(
     new PageRequest(page: 3, perPage: 20, orderBy: ['price' => 'ASC']),
-    Filter::any(['price >=' => '100.00'], ['sku IN' => ['CHAIR', 'TABLE']]),
 );
-$found = $products->findBy(['sku LIKE' => Like::contains($search)], ['sku' => 'ASC'], limit: 20);
+$found = $products->where(['sku LIKE' => Like::contains($search)])->all(['sku' => 'ASC'], limit: 20);
 $byId = $products->findMany([1, 2, 3]); // Product by ID; an ID without a row has no entry
 $rows = $products->rows(['id', 'sku'], orderBy: ['id' => 'ASC']);
 $skus = $products->pluck('sku', orderBy: ['sku' => 'ASC']);
 
-foreach ($products->read()->iterateById(batchSize: 500) as $product) {
+foreach ($products->iterateById(batchSize: 500) as $product) {
     // Export one model at a time; completed owner batches are released.
 }
 ```
 
-The repository's own read methods use the default settings: the active rows,
-the mapping's default locale, no relations and no lock. `read()` returns the
-same reads as a `ReadQuery`, and `withLocale()`, `with()`, `withVisibility()`
-and `forUpdate()` return one with that setting changed; a query keeps its
-settings and can be reused.
+Call any read directly on the repository. Use `where()` to share conditions between reads.
+
+```php
+$budget = $products->where(['price <' => '100.00']);
+$chairs = $budget->where(['sku LIKE' => 'CHAIR%']);
+
+$total = $budget->count();
+$cheapest = $chairs->first(orderBy: ['price' => 'ASC']);
+$labels = $chairs->pairs('id', 'sku');
+```
+
+Each `where()` adds an AND condition. It returns a new `ReadQuery` with the full read
+API and no writes. You can combine it with `withLocale()`, `with()`, `withVisibility()`
+and `forUpdate()` in any order. The original repository keeps its default settings.
 
 `page()` returns the items of one page and the number of matching rows on all
 pages. It ends the order with the primary key, so rows with equal prices keep
-their pages, and counts only when the page cannot tell the total. `findBy()`
+their pages, and counts only when the page cannot tell the total. `all()`
 takes a row **offset** instead of a page number; give it an explicit order with
 a unique final key for stable pages. `iterateById` supports
 integer primary keys and does not provide a snapshot across concurrent changes.
@@ -134,8 +153,7 @@ $query = $products->withLocale('uk', fallback: 'en')->with([
     'category',
     new Load('tags', criteria: ['enabled' => true], orderBy: ['name' => 'ASC']),
 ]);
-$page = $query->findBy(
-    Filter::related('tags', ['slug' => 'sale']),
+$page = $query->where(Filter::related('tags', ['slug' => 'sale']))->all(
     orderBy: ['id' => 'ASC'],
     limit: 20,
 );
@@ -146,13 +164,13 @@ Locale and fallback flow into loaded relations and related predicates. Only
 translation. `Load::criteria` limits the loaded collection; `Filter::related`
 selects owners. One does not implicitly change the other.
 
-Criteria can also name a field of a `BelongsTo` target by its path, as an order
-does: `['category.name LIKE' => Like::contains($search)]`.
+Filter by category with `Filter::related('category', ['name LIKE' => Like::contains($search)])`.
+Order by `['category.name' => 'ASC']`. Loading a category with `with()` leaves that order unchanged.
 
 The [public API reference](api.md) defines mappings, translation storage, all four
 relation types, visibility, and transaction behavior. In the source checkout,
 `examples/definitions.php` configures a complete catalog; run
-`php examples/relations.php` after `composer install` to check its four-query budget.
+`php examples/relations.php` after `composer install` to try locale fallback and batch loading. The integration tests verify the four-query budget.
 
 ## Further reading
 

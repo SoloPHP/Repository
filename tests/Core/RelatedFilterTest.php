@@ -4,18 +4,12 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Tests\Core;
 
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
-use Psr\Log\AbstractLogger;
 use RuntimeException;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
-use Solo\Repository\Internal\Database;
 use Solo\Repository\Internal\FieldResolver;
 use Solo\Repository\Internal\Locale;
 use Solo\Repository\Internal\PredicateCompiler;
@@ -28,36 +22,16 @@ use Solo\Repository\Relations\HasOne;
 use Solo\Repository\Repository;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
-use Stringable;
 
-final class RelatedFilterTest extends TestCase
+final class RelatedFilterTest extends SqliteTestCase
 {
-    private Connection $connection;
     private Repository $products;
     private Mapping $categories;
     private Mapping $tags;
-    private AbstractLogger $log;
 
     protected function setUp(): void
     {
-        $this->log = new class extends AbstractLogger {
-            public array $sql = [];
-            public array $parameters = [];
-
-            public function log($level, string|Stringable $message, array $context = []): void
-            {
-                if (isset($context['sql'])) {
-                    $this->sql[] = $context['sql'];
-                    $this->parameters[] = $context['params'] ?? [];
-                }
-            }
-        };
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(
-            ['driver' => 'pdo_sqlite', 'memory' => true],
-            $configuration,
-        );
+        parent::setUp();
         $this->createTables();
         $this->seed();
         $this->categories = new Mapping(
@@ -70,7 +44,7 @@ final class RelatedFilterTest extends TestCase
             ],
             hydrate: self::forbiddenHydration(...),
             softDeleteColumn: 'deleted_at',
-            translations: new Translations('category_translations', 'category_id', ['name' => Types::STRING], 'de'),
+            translations: new Translations('category_translations', 'category_id', ['name'], 'de'),
             relations: [
                 'parent' => new BelongsTo(
                     fn (): Mapping => $this->categories,
@@ -92,7 +66,7 @@ final class RelatedFilterTest extends TestCase
             ],
             hydrate: self::forbiddenHydration(...),
             softDeleteColumn: 'deleted_at',
-            translations: new Translations('tag_translations', 'tag_id', ['name' => Types::STRING], 'uk'),
+            translations: new Translations('tag_translations', 'tag_id', ['name'], 'uk'),
             relations: [
                 'category' => new BelongsTo(
                     fn (): Mapping => $this->categories,
@@ -102,29 +76,24 @@ final class RelatedFilterTest extends TestCase
             ],
         );
         $this->products = $this->productRepository();
-        $this->clearLog();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
+        $this->log->reset();
     }
 
     #[DataProvider('relationCases')]
     public function testAllRelationKindsUseTheirOwnTargetScope(Filter $criteria, array $ids): void
     {
-        self::assertSame($ids, $this->ids($this->products->read(), $criteria));
-        self::assertCount(1, $this->log->sql);
-        self::assertStringContainsString('EXISTS (SELECT 1', $this->log->sql[0]);
+        self::assertSame($ids, $this->ids($this->products, $criteria));
+        self::assertCount(1, $this->log->statements());
+        self::assertStringContainsString('EXISTS (SELECT 1', $this->log->statements()[0]);
     }
 
     #[DataProvider('relationCases')]
     public function testQueryBuilderCorrelatesEveryRelationKindToItsAlias(Filter $criteria, array $ids): void
     {
-        $builder = $this->products->read()->queryBuilder('p', $criteria)->select('p.id')->orderBy('p.id');
+        $builder = $this->products->where($criteria)->dbalQuery('p')->select('p.id')->orderBy('p.id');
 
         self::assertSame($ids, $builder->fetchFirstColumn());
-        self::assertStringContainsString('"p_related1"', $this->log->sql[0]);
+        self::assertStringContainsString('"p_related1"', $this->log->statements()[0]);
     }
 
     public function testQueryBuilderRejectsRelationLoads(): void
@@ -132,7 +101,7 @@ final class RelatedFilterTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Query builders cannot load relations');
 
-        $this->products->with(['category'])->queryBuilder('p');
+        $this->products->with(['category'])->dbalQuery('p');
     }
 
     public static function relationCases(): iterable
@@ -147,11 +116,11 @@ final class RelatedFilterTest extends TestCase
 
     public function testOneRelatedCallRequiresTheSameRowButSeparateCallsMayUseDifferentRows(): void
     {
-        self::assertSame([2], $this->ids($this->products->read(), Filter::related('tags', [
+        self::assertSame([2], $this->ids($this->products, Filter::related('tags', [
             'color' => 'red',
             'size' => 'large',
         ])));
-        self::assertSame([1, 2], $this->ids($this->products->read(), Filter::all(
+        self::assertSame([1, 2], $this->ids($this->products, Filter::all(
             Filter::related('tags', ['color' => 'red']),
             Filter::related('tags', ['size' => 'large']),
         )));
@@ -159,14 +128,14 @@ final class RelatedFilterTest extends TestCase
 
     public function testOrInsideAndOutsideRelatedPreservesGroupingAndVisibility(): void
     {
-        self::assertSame([1, 2], $this->ids($this->products->read(), Filter::related('tags', Filter::any(
+        self::assertSame([1, 2], $this->ids($this->products, Filter::related('tags', Filter::any(
             ['slug' => 'red-small'],
             ['slug' => 'red-large'],
         ))));
         $criteria = Filter::any(['id' => 4], Filter::related('tags', ['slug' => 'red-large']));
-        self::assertSame([2, 4], $this->ids($this->products->read(), $criteria));
+        self::assertSame([2, 4], $this->ids($this->products, $criteria));
         self::assertSame([2, 4, 5], $this->ids(
-            $this->products->read()->withVisibility(Visibility::All),
+            $this->products->withVisibility(Visibility::All),
             $criteria,
         ));
     }
@@ -174,36 +143,36 @@ final class RelatedFilterTest extends TestCase
     public function testMultipleMatchingRelatedRowsDoNotDuplicateParentsOrChangePagination(): void
     {
         $criteria = Filter::related('tags', ['color' => 'red', 'size' => 'large']);
-        self::assertSame(1, $this->products->read()->count($criteria));
-        self::assertTrue($this->products->read()->exists($criteria));
-        self::assertSame([['id' => 2]], $this->products->read()->rows(['id'], $criteria, ['id' => 'ASC'], 1));
-        self::assertSame([], $this->products->read()->rows(['id'], $criteria, ['id' => 'ASC'], 1, 1));
+        self::assertSame(1, $this->products->where($criteria)->count());
+        self::assertTrue($this->products->where($criteria)->exists());
+        self::assertSame([['id' => 2]], $this->products->where($criteria)->rows(['id'], ['id' => 'ASC'], 1));
+        self::assertSame([], $this->products->where($criteria)->rows(['id'], ['id' => 'ASC'], 1, 1));
     }
 
     public function testRelationVisibilityIsExplicitAndCannotBeOverriddenByAUserOrBranch(): void
     {
-        self::assertSame([], $this->ids($this->products->read(), Filter::related('tags', Filter::any(
+        self::assertSame([], $this->ids($this->products, Filter::related('tags', Filter::any(
             ['slug' => 'not-present'],
             ['deleted_at !=' => null],
         ))));
-        self::assertSame([3, 6], $this->ids($this->products->read(), Filter::related(
+        self::assertSame([3, 6], $this->ids($this->products, Filter::related(
             'tags',
             visibility: Visibility::Deleted,
         )));
-        self::assertSame([1, 2, 3, 6], $this->ids($this->products->read(), Filter::related(
+        self::assertSame([1, 2, 3, 6], $this->ids($this->products, Filter::related(
             'tags',
             visibility: Visibility::All,
         )));
         self::assertSame([1, 2, 5], $this->ids(
-            $this->products->read()->withVisibility(Visibility::All),
+            $this->products->withVisibility(Visibility::All),
             Filter::related('tags'),
         ));
-        self::assertSame([], $this->ids($this->products->read(), Filter::related(
+        self::assertSame([], $this->ids($this->products, Filter::related(
             'tags',
             Filter::related('category', ['code' => 'hidden']),
             Visibility::All,
         )));
-        self::assertSame([3, 6], $this->ids($this->products->read(), Filter::related(
+        self::assertSame([3, 6], $this->ids($this->products, Filter::related(
             'tags',
             Filter::related('category', ['code' => 'hidden'], Visibility::All),
             Visibility::All,
@@ -212,16 +181,16 @@ final class RelatedFilterTest extends TestCase
 
     public function testNestedAndSelfRelationsCorrelateToTheImmediateOwner(): void
     {
-        $categories = new Repository($this->connection, $this->categories);
-        self::assertSame([2], $this->ids($categories->read(), Filter::related(
+        $categories = new Repository($this->db, $this->categories);
+        self::assertSame([2], $this->ids($categories, Filter::related(
             'parent',
             ['code' => 'furniture'],
         )));
-        self::assertSame([2, 6], $this->ids($this->products->read(), Filter::related(
+        self::assertSame([2, 6], $this->ids($this->products, Filter::related(
             'category',
             Filter::related('parent', ['code' => 'furniture']),
         )));
-        self::assertSame([1, 2], $this->ids($this->products->read(), Filter::related(
+        self::assertSame([1, 2], $this->ids($this->products, Filter::related(
             'tags',
             Filter::related('category', Filter::related('parent', ['code' => 'furniture'])),
         )));
@@ -229,9 +198,9 @@ final class RelatedFilterTest extends TestCase
 
     public function testRootDefaultLocaleIsInheritedEvenWhenTheRootDoesNotNeedATranslationJoin(): void
     {
-        self::assertSame([2], $this->ids($this->products->read(), Filter::related('tags', ['name' => 'Sale'])));
-        self::assertStringNotContainsString('product_translations', $this->log->sql[0]);
-        self::assertSame(['en', 'Sale'], array_values($this->log->parameters[0]));
+        self::assertSame([2], $this->ids($this->products, Filter::related('tags', ['name' => 'Sale'])));
+        self::assertStringNotContainsString('product_translations', $this->log->statements()[0]);
+        self::assertSame(['en', 'Sale'], array_values($this->log->queries[0]['params']));
     }
 
     public function testExplicitLocaleAndFallbackAreInheritedThroughNestedRelatedFilters(): void
@@ -243,15 +212,15 @@ final class RelatedFilterTest extends TestCase
             'tags',
             Filter::related('category', ['name' => 'Chairs']),
         )));
-        self::assertSame(['uk', 'en', 'Chairs'], array_values($this->log->parameters[2]));
+        self::assertSame(['uk', 'en', 'Chairs'], array_values($this->log->queries[2]['params']));
     }
 
     public function testFirstTranslatedDescendantSuppliesItsDefaultAndPassesItDown(): void
     {
         $products = $this->productRepository(translated: false);
-        self::assertSame([2], $this->ids($products->read(), Filter::related('tags', ['name' => 'Розпродаж'])));
-        self::assertSame([2, 6], $this->ids($products->read(), Filter::related('category', ['name' => 'Stühle'])));
-        self::assertSame([], $this->ids($products->read(), Filter::related(
+        self::assertSame([2], $this->ids($products, Filter::related('tags', ['name' => 'Розпродаж'])));
+        self::assertSame([2, 6], $this->ids($products, Filter::related('category', ['name' => 'Stühle'])));
+        self::assertSame([], $this->ids($products, Filter::related(
             'tags',
             Filter::related('category', ['name' => 'Stühle']),
         )));
@@ -268,18 +237,18 @@ final class RelatedFilterTest extends TestCase
             Filter::related('tags', ['name' => 'Disabled']),
             Filter::related('tags', Filter::related('category', ['name' => 'Chairs'])),
         );
-        self::assertSame([2], $this->ids($this->products->read(), $criteria));
-        self::assertSame(4, substr_count($this->log->sql[0], 'EXISTS (SELECT 1'));
-        preg_match_all('/FROM "(?:tags|categories)" (br_base_related[0-9]+)/', $this->log->sql[0], $matches);
+        self::assertSame([2], $this->ids($this->products, $criteria));
+        self::assertSame(4, substr_count($this->log->statements()[0], 'EXISTS (SELECT 1'));
+        preg_match_all('/FROM "(?:tags|categories)" (br_base_related[0-9]+)/', $this->log->statements()[0], $matches);
         self::assertCount(4, array_unique($matches[1]));
-        self::assertCount(6, $this->log->parameters[0]);
-        self::assertCount(3, array_filter($this->log->parameters[0], static fn ($value): bool => $value === 'en'));
+        self::assertCount(6, $this->log->queries[0]['params']);
+        self::assertCount(3, array_filter($this->log->queries[0]['params'], static fn ($value): bool => $value === 'en'));
     }
 
     public function testFoldedRelatedBranchesDoNotCreateExistsJoinsOrBindings(): void
     {
         $builder = $this->connection->createQueryBuilder()->select('1')->from('products', 'br_base');
-        $db = new Database($this->connection);
+        $db = $this->db->sql;
         $mapping = $this->productMapping();
         $fields = new FieldResolver($db, $mapping, $builder, 'br_base', new Locale('uk', 'en'));
         $compiler = new PredicateCompiler($db, $mapping, $builder, $fields);
@@ -287,13 +256,13 @@ final class RelatedFilterTest extends TestCase
         self::assertSame([], $builder->getParameters());
         self::assertSame('SELECT 1 FROM products br_base', $builder->getSQL());
 
-        self::assertSame(2, $this->products->read()->count(Filter::related('tags', Filter::any(
+        self::assertSame(2, $this->products->where(Filter::related('tags', Filter::any(
             [],
             ['name' => 'Ignored'],
-        ))));
-        self::assertStringNotContainsString('tag_translations', $this->log->sql[0]);
-        self::assertSame([], $this->log->parameters[0]);
-        self::assertSame(5, $this->products->read()->count(Filter::not(Filter::related('tags', ['id IN' => []]))));
+        )))->count());
+        self::assertStringNotContainsString('tag_translations', $this->log->statements()[0]);
+        self::assertSame([], $this->log->queries[0]['params']);
+        self::assertSame(5, $this->products->where(Filter::not(Filter::related('tags', ['id IN' => []])))->count());
     }
 
     /** @param array<string, mixed>|Filter $criteria */
@@ -302,9 +271,9 @@ final class RelatedFilterTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
         try {
-            $this->products->read()->count($criteria);
+            $this->products->where($criteria)->count();
         } finally {
-            self::assertSame([], $this->log->sql);
+            self::assertSame([], $this->log->statements());
         }
     }
 
@@ -318,17 +287,9 @@ final class RelatedFilterTest extends TestCase
         yield 'unknown target field under false' => [Filter::all(['id IN' => []], Filter::related('tags', ['x' => 1]))];
         yield 'invalid nested branch under true' => [Filter::related('tags', Filter::any([], ['name LIKE' => null]))];
         yield 'deleted visibility without metadata' => [Filter::related('detail', visibility: Visibility::Deleted)];
-        yield 'path through many to many' => [['tags.slug' => 'sale']];
-        yield 'path through has many' => [['reviews.rating >=' => 4]];
-        yield 'path through has one' => [['detail.note' => 'good']];
-        yield 'path through to many after belongs to' => [['category.tags.slug' => 'sale']];
-        yield 'path through an unknown relation' => [['maker.name' => 'x']];
-        yield 'path to an unknown target field' => [['category.title' => 'x']];
-        yield 'path with an empty segment' => [['category..code' => 'x']];
-        yield 'path ending in a dot' => [['category.' => 'x']];
-        yield 'path starting with a number' => [['1.code' => 'x']];
-        yield 'path ending in a number' => [['category.1' => 'x']];
-        yield 'unknown field in a Filter value' => [['q' => Filter::any(['sku' => 'sku-1'], ['title' => 'x'])]];
+        yield 'dotted field' => [['category.code' => 'chairs']];
+        yield 'colliding paths' => [[' category.id' => 1, 'category.id' => 2]];
+        yield 'filter as field value' => [['category_id' => Filter::related('category')]];
     }
 
     /** @param array<string, mixed>|Filter $criteria */
@@ -345,7 +306,7 @@ final class RelatedFilterTest extends TestCase
                 self::fail('Related write criteria must be rejected.');
             } catch (InvalidArgumentException $exception) {
                 self::assertStringContainsString('only for read queries', $exception->getMessage());
-                self::assertSame([], $this->log->sql);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
@@ -353,11 +314,10 @@ final class RelatedFilterTest extends TestCase
     public static function writeCriteria(): iterable
     {
         yield 'direct' => [Filter::related('tags')];
+        yield 'named related filter' => [Filter::fromArray(['tags' => Filter::related('tags')])];
         yield 'under true' => [Filter::any([], Filter::related('tags'))];
         yield 'under false' => [Filter::all(['id IN' => []], Filter::related('tags'))];
         yield 'empty related set' => [Filter::related('tags', ['id IN' => []])];
-        yield 'relation path' => [['category.code' => 'chairs']];
-        yield 'path through an unknown relation' => [['maker.name' => 'x']];
         yield 'unknown related filter' => [Filter::related('maker')];
     }
 
@@ -369,7 +329,7 @@ final class RelatedFilterTest extends TestCase
                 Filter::related($name);
                 self::fail('A related filter must use a relation name or a dotted relation path.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->log->sql);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
@@ -410,10 +370,10 @@ final class RelatedFilterTest extends TestCase
     ): void {
         $related = Filter::related($path, $criteria);
         self::assertEquals($nested, $related);
-        self::assertSame($ids, $this->ids($this->products->read(), $related));
-        self::assertSame($ids, $this->ids($this->products->read(), $nested));
-        self::assertSame($this->log->sql[1], $this->log->sql[0]);
-        self::assertSame($this->log->parameters[1], $this->log->parameters[0]);
+        self::assertSame($ids, $this->ids($this->products, $related));
+        self::assertSame($ids, $this->ids($this->products, $nested));
+        self::assertSame($this->log->statements()[1], $this->log->statements()[0]);
+        self::assertSame($this->log->queries[1]['params'], $this->log->queries[0]['params']);
     }
 
     public function testAPathAppliesItsVisibilityToTheLastRelation(): void
@@ -425,120 +385,92 @@ final class RelatedFilterTest extends TestCase
         $nested = Filter::related('tags', Filter::related('category', ['code' => 'hidden'], Visibility::All));
         self::assertEquals($nested, $all);
         $active = Filter::related('tags.category', ['code' => 'hidden']);
-        self::assertSame([], $this->ids($this->products->read(), $active));
+        self::assertSame([], $this->ids($this->products, $active));
         // Products 3 and 6 reach the category only through the deleted tag 5
-        self::assertSame([2], $this->ids($this->products->read(), $all));
+        self::assertSame([2], $this->ids($this->products, $all));
     }
 
-    /** @return iterable<string, array{array<string, mixed>, Filter, list<int>}> */
-    public static function belongsToPaths(): iterable
+    public function testNegatedRelatedFilterKeepsRowsWithoutAnActiveTarget(): void
     {
-        yield 'one target field' => [
-            ['category.code' => 'chairs'],
-            Filter::related('category', ['code' => 'chairs']),
-            [2, 6],
-        ];
-        yield 'a key with spaces around it, as a plain field may have' => [
-            [' category.code ' => 'chairs'],
-            Filter::related('category', ['code' => 'chairs']),
-            [2, 6],
-        ];
-        yield 'a translated target field in the locale of the read' => [
-            ['category.name' => 'Chairs'],
-            Filter::related('category', ['name' => 'Chairs']),
-            [2, 6],
-        ];
-        yield 'conditions on one target' => [
-            ['category.code' => 'chairs', 'sku' => 'sku-2', 'category.parent_id' => 1],
-            Filter::all(['sku' => 'sku-2'], Filter::related('category', ['code' => 'chairs', 'parent_id' => 1])),
-            [2],
-        ];
-        yield 'conditions on one target two relations away' => [
-            ['category.parent.code LIKE' => 'furn%', 'category.parent.id' => 1],
-            Filter::related('category', Filter::related('parent', ['code LIKE' => 'furn%', 'id' => 1])),
-            [2, 6],
-        ];
+        $chairs = Filter::related('category', ['code' => 'chairs']);
+        self::assertSame([1, 3, 4], $this->ids($this->products, Filter::not($chairs)));
     }
 
-    /** @param array<string, mixed> $path */
-    #[DataProvider('belongsToPaths')]
-    public function testABelongsToPathIsTheRelatedFilterOfItsTarget(array $path, Filter $related, array $ids): void
+    public function testFromArrayCombinesComparisonsAndNamedFilters(): void
     {
-        self::assertSame($ids, $this->ids($this->products->read(), $path));
-        self::assertSame($ids, $this->ids($this->products->read(), $related));
-        self::assertSame($this->log->sql[1], $this->log->sql[0]);
+        $criteria = Filter::fromArray([
+            'id IN' => [1, 2, 4],
+            'q' => Filter::any(['category_id' => null], ['sku IN' => ['sku-2', 'sku-6']]),
+            'category' => Filter::related('category'),
+        ]);
+
+        self::assertSame([2], $this->ids($this->products, $criteria));
     }
 
-    public function testABelongsToPathSeesActiveTargetsAndNotKeepsRowsWithoutOne(): void
+    public function testFromArrayRequiresNamedEntries(): void
     {
-        self::assertSame([], $this->ids($this->products->read(), ['category.code' => 'hidden']));
-        // Product 3 is in the deleted category, 4 in none
-        self::assertSame([1, 3, 4], $this->ids($this->products->read(), Filter::not(['category.code' => 'chairs'])));
+        $this->expectException(InvalidArgumentException::class);
+        Filter::fromArray([Filter::any()]);
     }
 
-    public function testAPathInsideARelatedFilterStartsAtItsTarget(): void
+    public function testFromArrayCannotTurnAnEmptyInputIntoAnUnrestrictedWrite(): void
     {
-        self::assertSame([1, 2], $this->ids(
-            $this->products->read(),
-            Filter::related('tags', ['category.code' => 'chairs']),
-        ));
-        self::assertSame([1], $this->ids(
-            $this->products->read()->withLocale('uk', 'en'),
-            Filter::any(['category.name' => 'Меблі'], ['category.name' => 'nothing']),
-        ));
+        $empty = Filter::fromArray([]);
+        self::assertSame(5, $this->products->where($empty)->count());
+        $this->expectException(InvalidArgumentException::class);
+        $this->products->deleteBy($empty);
     }
 
-    public function testAFilterValueJoinsTheCriteriaAndItsKeyOnlyLabelsIt(): void
+    public function testLabelledFilterSuggestsFromArrayBeforeLookingUpTheLabelAsAField(): void
     {
-        $tagged = Filter::related('tags', ['color' => 'red']);
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Filter::fromArray()');
+        $this->products->where(['q' => Filter::any(['sku' => 'sku-1'])])->count();
+    }
 
-        self::assertSame([1, 2], $this->ids($this->products->read(), ['category_id IN' => [1, 2], 'q' => $tagged]));
-        self::assertSame([1, 2], $this->ids($this->products->read(), Filter::all(['category_id IN' => [1, 2]], $tagged)));
-        self::assertSame($this->log->sql[1], $this->log->sql[0]);
-        self::assertSame($this->log->parameters[1], $this->log->parameters[0]);
-
-        // The key of a Filter names no condition, even when it is a field of the mapping
-        self::assertSame([2, 6], $this->ids($this->products->read(), [
-            'category_id' => Filter::related('category', ['code' => 'chairs']),
-        ]));
-        self::assertSame(2, $this->productRepository(translated: false)->updateBy(
-            ['q' => Filter::any(['sku' => 'sku-1'], ['sku' => 'sku-2'])],
-            ['sku' => 'changed'],
-        ));
+    public function testWriteRejectsFiltersInFieldValuesBeforeSql(): void
+    {
+        try {
+            $this->products->deleteBy(['id' => Filter::any(['sku' => 'sku-1'])]);
+            self::fail('A field must not be discarded when its value is a filter.');
+        } catch (InvalidArgumentException $error) {
+            self::assertStringContainsString('Filter::fromArray()', $error->getMessage());
+            self::assertSame([], $this->log->statements());
+        }
     }
 
     public function testGlobalParameterBudgetIncludesRootFieldsNestedValuesAndEveryLocaleJoin(): void
     {
         foreach ([false, true] as $extraParameter) {
-            $this->clearLog();
+            $this->log->reset();
             $criteria = Filter::all(
                 ['id IN' => range(1, $extraParameter ? 898 : 897)],
                 Filter::related('tags', ['name' => 'Sale']),
             );
             if ($extraParameter) {
                 try {
-                    $this->products->read()->rows(['id', 'name'], $criteria);
+                    $this->products->where($criteria)->rows(['id', 'name']);
                     self::fail('Root and related locale bindings must share one parameter budget.');
                 } catch (InvalidArgumentException) {
-                    self::assertSame([], $this->log->sql);
+                    self::assertSame([], $this->log->statements());
                 }
             } else {
                 self::assertSame(
                     [['id' => 2, 'name' => null]],
-                    $this->products->read()->rows(['id', 'name'], $criteria),
+                    $this->products->where($criteria)->rows(['id', 'name']),
                 );
-                self::assertCount(900, $this->log->parameters[0]);
+                self::assertCount(900, $this->log->queries[0]['params']);
             }
         }
 
-        $this->clearLog();
+        $this->log->reset();
         $criteria = Filter::all(
             ['id IN' => range(1, 894)],
             Filter::related('tags', ['name' => 'Розпродаж']),
             Filter::related('tags', ['name' => '']),
         );
         self::assertSame([2], $this->ids($this->products->withLocale('uk', 'en'), $criteria));
-        self::assertCount(900, $this->log->parameters[0]);
+        self::assertCount(900, $this->log->queries[0]['params']);
     }
 
     public function testExistingNamedParametersAreNotOverwrittenByRelatedLocalesOrValues(): void
@@ -547,7 +479,7 @@ final class RelatedFilterTest extends TestCase
         $builder->setParameter('locale1', 'keep', Types::STRING);
         $builder->setParameter('predicate1', 'keep', Types::STRING);
         $builder->setParameter('dcValue1', 'keep', Types::STRING);
-        $db = new Database($this->connection);
+        $db = $this->db->sql;
         $mapping = $this->productMapping();
         $fields = new FieldResolver($db, $mapping, $builder, 'br_base', null);
         $sql = (new PredicateCompiler($db, $mapping, $builder, $fields))
@@ -580,7 +512,7 @@ final class RelatedFilterTest extends TestCase
             primaryKey: 'select',
             generatedId: false,
         );
-        $repository = new Repository($this->connection, new Mapping(
+        $repository = new Repository($this->db, new Mapping(
             table: 'order',
             columns: ['key' => Types::STRING],
             hydrate: self::forbiddenHydration(...),
@@ -596,14 +528,14 @@ final class RelatedFilterTest extends TestCase
                 ),
             ],
         ));
-        $this->clearLog();
+        $this->log->reset();
 
         self::assertSame(
             [['key' => '01']],
-            $repository->read()->rows(['key'], Filter::related('groups', ['where' => $value])),
+            $repository->where(Filter::related('groups', ['where' => $value]))->rows(['key']),
         );
-        self::assertStringNotContainsString($value, $this->log->sql[0]);
-        self::assertSame([$value], array_values($this->log->parameters[0]));
+        self::assertStringNotContainsString($value, $this->log->statements()[0]);
+        self::assertSame([$value], array_values($this->log->queries[0]['params']));
     }
 
     public function testRelationsAndTranslationJoinsRespectTheReferencedPrimaryKeyCollation(): void
@@ -629,16 +561,16 @@ final class RelatedFilterTest extends TestCase
             hydrate: self::forbiddenHydration(...),
             primaryKey: 'key',
             generatedId: false,
-            translations: new Translations('case_label_translations', 'label_key', ['name' => Types::STRING], 'uk'),
+            translations: new Translations('case_label_translations', 'label_key', ['name'], 'uk'),
         );
         $target = static fn (): Mapping => $labels;
-        $repository = new Repository($this->connection, new Mapping(
+        $repository = new Repository($this->db, new Mapping(
             table: 'case_owners',
             columns: ['key' => Types::STRING, 'target_key' => Types::STRING],
             hydrate: self::forbiddenHydration(...),
             primaryKey: 'key',
             generatedId: false,
-            translations: new Translations('case_owner_translations', 'owner_key', ['name' => Types::STRING], 'en'),
+            translations: new Translations('case_owner_translations', 'owner_key', ['name'], 'en'),
             relations: [
                 'featured' => new BelongsTo($target, 'target_key', self::forbiddenAssign(...)),
                 'single' => new HasOne($target, 'owner_key', self::forbiddenAssign(...)),
@@ -654,17 +586,17 @@ final class RelatedFilterTest extends TestCase
         ));
 
         foreach (['featured', 'single', 'many', 'linked'] as $relation) {
-            self::assertSame([['key' => 'Owner']], $repository->read()->rows(['key'], Filter::related($relation)));
+            self::assertSame([['key' => 'Owner']], $repository->where(Filter::related($relation))->rows(['key']));
             self::assertSame(
                 [['key' => 'Owner', 'name' => 'Owner translation']],
-                $repository->read()->rows(['key', 'name'], Filter::related($relation, ['name' => 'Label translation'])),
+                $repository->where(Filter::related($relation, ['name' => 'Label translation']))->rows(['key', 'name']),
             );
         }
     }
 
     private function productRepository(bool $translated = true): Repository
     {
-        return new Repository($this->connection, $this->productMapping($translated), parameterLimit: 900);
+        return new Repository(Database::fromDbal($this->connection, parameterLimit: 900), $this->productMapping($translated));
     }
 
     private function productMapping(bool $translated = true): Mapping
@@ -697,7 +629,7 @@ final class RelatedFilterTest extends TestCase
             hydrate: self::forbiddenHydration(...),
             softDeleteColumn: 'deleted_at',
             translations: $translated
-                ? new Translations('product_translations', 'product_id', ['name' => Types::STRING], 'en')
+                ? new Translations('product_translations', 'product_id', ['name'], 'en')
                 : null,
             relations: [
                 'category' => new BelongsTo(
@@ -793,13 +725,7 @@ final class RelatedFilterTest extends TestCase
 
     private function ids(ReadQuery $query, array|Filter $criteria): array
     {
-        return array_column($query->rows(['id'], $criteria, ['id' => 'ASC']), 'id');
-    }
-
-    private function clearLog(): void
-    {
-        $this->log->sql = [];
-        $this->log->parameters = [];
+        return array_column($query->where($criteria)->rows(['id'], ['id' => 'ASC']), 'id');
     }
 
     private static function forbiddenHydration(array $row): never

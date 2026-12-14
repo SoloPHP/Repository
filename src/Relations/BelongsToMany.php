@@ -17,13 +17,13 @@ use Solo\Repository\Mapping;
 final readonly class BelongsToMany extends Relation
 {
     /**
-     * @param callable(): Mapping<TTarget> $target
+     * @param Mapping<TTarget>|(callable(): Mapping<TTarget>) $target
      * @param (callable(TOwner, list<TTarget>): TOwner)|null $assign NULL when the relation is only
      *                                                              filtered by or linked.
      * @param array<string, string> $orderBy
      */
     public function __construct(
-        callable $target,
+        Mapping|callable $target,
         public string $pivotTable,
         public string $foreignPivotKey,
         public string $relatedPivotKey,

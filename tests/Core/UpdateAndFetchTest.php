@@ -5,44 +5,30 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use DateTimeImmutable;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
-use Doctrine\DBAL\Logging\Middleware;
-use Doctrine\DBAL\Platforms\MySQLPlatform;
-use Doctrine\DBAL\Query\QueryBuilder;
-use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 use Solo\Repository\Mapping;
 use Solo\Repository\RecordNotFoundException;
 use Solo\Repository\Repository;
 use Solo\Repository\Tests\Core\Fixtures\WriteArticle;
 use Solo\Repository\Tests\Core\Fixtures\WriteArticleStatus;
 use Solo\Repository\Tests\Core\Fixtures\WriteCurrency;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Translations;
+use Solo\Repository\UniqueConstraintViolationException;
 use Solo\Repository\Visibility;
 
-final class UpdateOrFailTest extends TestCase
+final class UpdateAndFetchTest extends SqliteTestCase
 {
     private const string NOT_FOUND = 'No visible row of "items" has the requested ID.';
     private const string RESERVED = 'Use dedicated operations instead of changing ID or visibility.';
 
-    private Connection $connection;
-    private QueryLog $log;
     private Repository $items;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        parent::setUp();
         $this->connection->executeStatement('CREATE TABLE items (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             sku TEXT NOT NULL UNIQUE,
@@ -64,18 +50,13 @@ final class UpdateOrFailTest extends TestCase
         foreach ($rows as $row) {
             $this->connection->insert('items', array_combine(['id', 'sku', 'amount', 'note', 'deleted_at'], $row));
         }
-        $this->items = new Repository($this->connection, $this->mapping());
+        $this->items = new Repository($this->db, $this->mapping());
         $this->log->reset();
     }
 
-    protected function tearDown(): void
+    public function testReturnsTheRowAsItIsAfterTheUpdateBetweenTwoLockingReads(): void
     {
-        $this->connection->close();
-    }
-
-    public function testReturnsTheRowAsItIsAfterTheUpdateInOneUpdateAndOneSelect(): void
-    {
-        $item = $this->items->updateOrFail(1, ['sku' => 'changed', 'amount' => 15, 'note' => null]);
+        $item = $this->items->updateAndFetch(1, ['sku' => 'changed', 'amount' => 15, 'note' => null]);
 
         self::assertSame(1, $item->id);
         self::assertSame('changed', $item->sku);
@@ -84,9 +65,10 @@ final class UpdateOrFailTest extends TestCase
         self::assertNull($item->deleted_at);
 
         $statements = $this->log->statements();
-        self::assertCount(2, $statements);
-        self::assertStringStartsWith('UPDATE "items" SET ', $statements[0]);
-        self::assertStringStartsWith('SELECT ', $statements[1]);
+        self::assertCount(3, $statements);
+        self::assertStringStartsWith('SELECT ', $statements[0]);
+        self::assertStringStartsWith('UPDATE "items" SET ', $statements[1]);
+        self::assertStringStartsWith('SELECT ', $statements[2]);
 
         // Only the row of the ID is changed.
         self::assertSame([
@@ -98,14 +80,14 @@ final class UpdateOrFailTest extends TestCase
 
     public function testAColumnThePatchLeavesOutKeepsItsValueInTheModel(): void
     {
-        $item = $this->items->updateOrFail(1, ['amount' => 11]);
+        $item = $this->items->updateAndFetch(1, ['amount' => 11]);
 
         self::assertSame([1, 'a', 11, 'first'], [$item->id, $item->sku, $item->amount, $item->note]);
     }
 
     public function testACanonicalIntegerStringIsTheSameIdAndTheModelHoldsTheKeyType(): void
     {
-        $item = $this->items->updateOrFail('2', ['amount' => '21']);
+        $item = $this->items->updateAndFetch('2', ['amount' => '21']);
 
         self::assertSame(2, $item->id);
         self::assertSame(21, $item->amount);
@@ -117,7 +99,7 @@ final class UpdateOrFailTest extends TestCase
         $before = $this->stored();
 
         try {
-            $this->items->updateOrFail(999, ['sku' => 'nobody']);
+            $this->items->updateAndFetch(999, ['sku' => 'nobody']);
             self::fail('An ID without a row must not be found.');
         } catch (RecordNotFoundException $exception) {
             self::assertSame('items', $exception->table);
@@ -129,21 +111,18 @@ final class UpdateOrFailTest extends TestCase
     }
 
     #[DataProvider('idsTheIntegerKeyRejects')]
-    public function testAnIdTheKeyTypeRejectsIsNotFoundRatherThanInvalid(string $id): void
+    public function testUpdatesRejectInvalidIdsBeforeSql(string $id): void
     {
-        try {
-            $this->items->updateOrFail($id, ['sku' => 'nobody']);
-            self::fail('An ID no row can have must not be found.');
-        } catch (RecordNotFoundException $exception) {
-            self::assertSame('items', $exception->table);
-            // The ID is kept as it came, not as a number it resembles.
-            self::assertSame($id, $exception->id);
-            self::assertSame(self::NOT_FOUND, $exception->getMessage());
+        foreach (['update', 'updateAndFetch'] as $method) {
+            foreach ([[], ['sku' => 'nobody']] as $patch) {
+                try {
+                    $this->items->{$method}($id, $patch);
+                    self::fail('Expected an invalid ID.');
+                } catch (InvalidArgumentException) {
+                    self::assertSame([], $this->log->statements());
+                }
+            }
         }
-
-        // No row can have the ID, so nothing is asked of the database.
-        self::assertSame([], $this->log->statements());
-        self::assertSame([1, 'a', 10, 'first', null], $this->stored()[0]);
     }
 
     public static function idsTheIntegerKeyRejects(): iterable
@@ -158,17 +137,10 @@ final class UpdateOrFailTest extends TestCase
         yield 'beyond the integer range' => ['99999999999999999999'];
     }
 
-    public function testTheSameRejectedIdIsInvalidForUpdate(): void
-    {
-        // update() is for IDs the application trusts: there such an ID is a mistake.
-        $this->expectException(InvalidArgumentException::class);
-        $this->items->update('007', ['sku' => 'nobody']);
-    }
-
     public function testASoftDeletedRowIsNotFoundAndIsNotChanged(): void
     {
         try {
-            $this->items->updateOrFail(3, ['sku' => 'revived', 'amount' => 0]);
+            $this->items->updateAndFetch(3, ['sku' => 'revived', 'amount' => 0]);
             self::fail('A soft-deleted row is not an active one.');
         } catch (RecordNotFoundException $exception) {
             self::assertSame('items', $exception->table);
@@ -183,7 +155,7 @@ final class UpdateOrFailTest extends TestCase
 
     public function testAnEmptyPatchRunsNoUpdateAndStillReturnsTheModel(): void
     {
-        $item = $this->items->updateOrFail(1, []);
+        $item = $this->items->updateAndFetch(1, []);
 
         self::assertSame([1, 'a', 10, 'first'], [$item->id, $item->sku, $item->amount, $item->note]);
         $statements = $this->log->statements();
@@ -198,7 +170,7 @@ final class UpdateOrFailTest extends TestCase
         $this->log->reset();
 
         try {
-            $this->items->updateOrFail($id, []);
+            $this->items->updateAndFetch($id, []);
             self::fail('An empty patch does not make the row exist.');
         } catch (RecordNotFoundException $exception) {
             self::assertSame('items', $exception->table);
@@ -215,54 +187,36 @@ final class UpdateOrFailTest extends TestCase
     {
         yield 'no row' => [999];
         yield 'a soft-deleted row' => [3];
-        yield 'an ID the key type rejects' => ['007'];
     }
 
     public function testAPatchThatChangesNothingStillReturnsTheModel(): void
     {
         $before = $this->stored();
 
-        $item = $this->items->updateOrFail(1, ['sku' => 'a', 'amount' => 10]);
+        $item = $this->items->updateAndFetch(1, ['sku' => 'a', 'amount' => 10]);
 
         self::assertSame([1, 'a', 10, 'first'], [$item->id, $item->sku, $item->amount, $item->note]);
         self::assertSame($before, $this->stored());
     }
 
-    public function testARowTheUpdateReportsAsUnaffectedIsStillFound(): void
+    public function testHydrationFailureRollsBackOnlyThePatchInsideAnOuterTransaction(): void
     {
-        // MySQL counts no affected row for a patch that leaves the row as it is.
-        $statements = [];
-        $connection = $this->createStub(Connection::class);
-        $connection->method('getConfiguration')->willReturn(new Configuration());
-        $connection->method('getDatabasePlatform')->willReturn(new MySQLPlatform());
-        $connection->method('createQueryBuilder')->willReturnCallback(
-            static fn(): QueryBuilder => new QueryBuilder($connection),
-        );
-        $connection->method('executeStatement')->willReturnCallback(
-            static function (string $sql) use (&$statements): int {
-                $statements[] = $sql;
-
-                return 0;
-            },
-        );
-        $connection->method('executeQuery')->willReturnCallback(
-            function (string $sql) use (&$statements): Result {
-                $statements[] = $sql;
-                $result = $this->createStub(Result::class);
-                $result->method('fetchAllAssociative')->willReturn([
-                    ['id' => 1, 'sku' => 'a', 'amount' => 10, 'note' => 'first', 'deleted_at' => null],
-                ]);
-
-                return $result;
-            },
-        );
-
-        $item = (new Repository($connection, $this->mapping()))->updateOrFail(1, ['sku' => 'a']);
-
-        self::assertSame([1, 'a', 10, 'first'], [$item->id, $item->sku, $item->amount, $item->note]);
-        self::assertCount(2, $statements);
-        self::assertStringStartsWith('UPDATE `items` SET ', $statements[0]);
-        self::assertStringStartsWith('SELECT ', $statements[1]);
+        $items = new Repository($this->db, new Mapping(
+            'items',
+            ['id' => Types::INTEGER, 'amount' => Types::INTEGER],
+            static fn(array $row): object => throw new LogicException('Invalid model'),
+        ));
+        $this->connection->transactional(function () use ($items): void {
+            $this->items->update(2, ['amount' => 22]);
+            try {
+                $items->updateAndFetch(1, ['amount' => 999]);
+                self::fail('Hydration must fail.');
+            } catch (LogicException $e) {
+                self::assertSame('Invalid model', $e->getMessage());
+            }
+            self::assertTrue($this->connection->isTransactionActive());
+        });
+        self::assertSame([10, 22], $this->items->pluck('amount', orderBy: ['id' => 'ASC']));
     }
 
     #[DataProvider('invalidPatches')]
@@ -274,7 +228,7 @@ final class UpdateOrFailTest extends TestCase
         // An active row, no row, a soft-deleted row and an ID the key type rejects: the patch is wrong for all.
         foreach ([1, 999, 3, 'abc', '007'] as $id) {
             try {
-                $this->items->updateOrFail($id, $patch);
+                $this->items->updateAndFetch($id, $patch);
                 self::fail('An invalid patch must be rejected.');
             } catch (InvalidArgumentException $exception) {
                 self::assertSame($message, $exception->getMessage());
@@ -322,12 +276,12 @@ final class UpdateOrFailTest extends TestCase
         string $message,
     ): void {
         $before = $this->stored();
-        $items = new Repository($this->connection, $this->mapping(hydrator: $hydrator, primaryKey: $primaryKey));
+        $items = new Repository($this->db, $this->mapping(hydrator: $hydrator, primaryKey: $primaryKey));
         $this->log->reset();
 
         try {
-            $items->updateOrFail(1, ['sku' => 'never']);
-            self::fail('A mapping that cannot return the model must reject updateOrFail().');
+            $items->updateAndFetch(1, ['sku' => 'never']);
+            self::fail('A mapping that cannot return the model must reject updateAndFetch().');
         } catch (LogicException $exception) {
             // Not one of its subclasses, such as the InvalidArgumentException of a bad patch.
             self::assertSame(LogicException::class, $exception::class);
@@ -340,15 +294,15 @@ final class UpdateOrFailTest extends TestCase
 
     public static function mappingsThatCannotReturnTheModel(): iterable
     {
-        yield 'no hydrator' => [false, 'id', 'updateOrFail() requires a hydrator; mapping "items" has none.'];
-        yield 'no primary key' => [true, null, 'updateOrFail() requires a primary key; mapping "items" has none.'];
-        yield 'neither' => [false, null, 'updateOrFail() requires a primary key; mapping "items" has none.'];
+        yield 'no hydrator' => [false, 'id', 'updateAndFetch() requires a hydrator; mapping "items" has none.'];
+        yield 'no primary key' => [true, null, 'updateAndFetch() requires a primary key; mapping "items" has none.'];
+        yield 'neither' => [false, null, 'updateAndFetch() requires a primary key; mapping "items" has none.'];
     }
 
     public function testTheSameRowsOnlyMappingStillUpdatesWithUpdate(): void
     {
-        // The check is updateOrFail()'s own: the update it is made of needs no hydrator.
-        $items = new Repository($this->connection, $this->mapping(hydrator: false));
+        // The check is updateAndFetch()'s own: the update it is made of needs no hydrator.
+        $items = new Repository($this->db, $this->mapping(hydrator: false));
 
         self::assertSame(1, $items->update(1, ['sku' => 'rows only']));
         self::assertSame('rows only', $this->stored()[0][1]);
@@ -360,12 +314,12 @@ final class UpdateOrFailTest extends TestCase
         $this->log->reset();
 
         try {
-            $this->items->updateOrFail(1, ['sku' => 'b']);
+            $this->items->updateAndFetch(1, ['sku' => 'b']);
             self::fail('Expected a unique constraint violation.');
         } catch (UniqueConstraintViolationException) {
             $statements = $this->log->statements();
-            self::assertCount(1, $statements);
-            self::assertStringStartsWith('UPDATE "items" SET ', $statements[0]);
+            self::assertCount(2, $statements);
+            self::assertStringStartsWith('UPDATE "items" SET ', $statements[1]);
         }
 
         self::assertSame($before, $this->stored());
@@ -373,22 +327,23 @@ final class UpdateOrFailTest extends TestCase
 
     public function testARowThatIsGoneBetweenTheUpdateAndTheReadIsNotFound(): void
     {
-        // Another writer soft-deletes the row after the update, just before it is read.
+        // Simulate a trigger changing visibility just before the final read.
         $this->log->beforeStatement = function (string $sql): void {
-            if (str_starts_with($sql, 'SELECT ')) {
+            if (str_starts_with($sql, 'SELECT ') && count($this->log->selects()) === 2) {
                 $this->log->beforeStatement = null;
                 $this->connection->executeStatement("UPDATE items SET deleted_at = '2026-06-07 08:09:10' WHERE id = 1");
             }
         };
 
         try {
-            $this->items->updateOrFail(1, ['amount' => 11]);
+            $this->items->updateAndFetch(1, ['amount' => 11]);
             self::fail('A row that is gone before the read cannot be returned.');
         } catch (RecordNotFoundException $exception) {
             self::assertSame('items', $exception->table);
             self::assertSame(1, $exception->id);
             self::assertSame(self::NOT_FOUND, $exception->getMessage());
         }
+        self::assertSame(10, $this->items->findOrFail(1)->amount);
     }
 
     public function testTheModelIsReadWithTheDefaultSettingsOfTheMapping(): void
@@ -398,26 +353,26 @@ final class UpdateOrFailTest extends TestCase
         $translations = new Translations(
             'item_translations',
             'item_id',
-            ['name' => Types::STRING],
+            ['name'],
             defaultLocale: 'en',
         );
-        $items = new Repository($this->connection, $this->mapping(translations: $translations));
+        $items = new Repository($this->db, $this->mapping(translations: $translations));
         $this->log->reset();
 
-        $item = $items->updateOrFail(1, ['amount' => 11]);
+        $item = $items->updateAndFetch(1, ['amount' => 11]);
 
         self::assertSame(11, $item->amount);
         self::assertSame('Chair', $item->name);
-        self::assertCount(2, $this->log->statements());
+        self::assertCount(3, $this->log->statements());
         // A row without a translation in the default locale has the field, as NULL.
-        $untranslated = $items->updateOrFail(2, ['amount' => 22]);
+        $untranslated = $items->updateAndFetch(2, ['amount' => 22]);
         self::assertTrue(property_exists($untranslated, 'name'));
         self::assertNull($untranslated->name);
 
         // A translated field is not a column of the patch.
         $this->log->reset();
         try {
-            $items->updateOrFail(1, ['name' => 'Armchair']);
+            $items->updateAndFetch(1, ['name' => 'Armchair']);
             self::fail('A translated field is written through translations(), not a patch.');
         } catch (InvalidArgumentException $exception) {
             self::assertSame('Unknown mapped column "name" of "items".', $exception->getMessage());
@@ -432,9 +387,9 @@ final class UpdateOrFailTest extends TestCase
     public function testAMappingWithoutSoftDeleteUpdatesAnyRowOfTheId(): void
     {
         // Without a soft-delete column every row is active, and deleted_at is a column like another.
-        $items = new Repository($this->connection, $this->mapping(softDelete: false));
+        $items = new Repository($this->db, $this->mapping(softDelete: false));
 
-        $item = $items->updateOrFail(3, ['sku' => 'plain', 'deleted_at' => null]);
+        $item = $items->updateAndFetch(3, ['sku' => 'plain', 'deleted_at' => null]);
 
         self::assertSame([3, 'plain', 30], [$item->id, $item->sku, $item->amount]);
         self::assertNull($item->deleted_at);
@@ -448,7 +403,7 @@ final class UpdateOrFailTest extends TestCase
         );
         $this->connection->insert('currencies', ['code' => 'EUR', 'name' => 'Euro']);
         $this->connection->insert('currencies', ['code' => '978', 'name' => 'Numeric']);
-        $currencies = new Repository($this->connection, new Mapping(
+        $currencies = new Repository($this->db, new Mapping(
             table: 'currencies',
             columns: ['code' => Types::STRING, 'name' => Types::STRING, 'decimals' => Types::INTEGER],
             hydrate: static fn(array $row): WriteCurrency => new WriteCurrency(...$row),
@@ -456,23 +411,25 @@ final class UpdateOrFailTest extends TestCase
             generatedId: false,
         ));
 
-        $euro = $currencies->updateOrFail('EUR', ['decimals' => 3]);
+        $euro = $currencies->updateAndFetch('EUR', ['decimals' => 3]);
         self::assertInstanceOf(WriteCurrency::class, $euro);
         self::assertSame(['EUR', 'Euro', 3], [$euro->code, $euro->name, $euro->decimals]);
 
         // An integer is the key's string.
-        self::assertSame('978', $currencies->updateOrFail(978, ['name' => 'Renamed'])->code);
+        self::assertSame('978', $currencies->updateAndFetch(978, ['name' => 'Renamed'])->code);
         self::assertSame('Renamed', $this->connection->fetchOne("SELECT name FROM currencies WHERE code = '978'"));
 
-        // For a string key "007" is an ID like another, which here no row has; the empty string no row can have.
-        foreach (['007', ''] as $id) {
-            try {
-                $currencies->updateOrFail($id, ['name' => 'Nobody']);
-                self::fail('An ID without a row must not be found.');
-            } catch (RecordNotFoundException $exception) {
-                self::assertSame('currencies', $exception->table);
-                self::assertSame($id, $exception->id);
-            }
+        try {
+            $currencies->updateAndFetch('007', ['name' => 'Nobody']);
+            self::fail('Expected a missing row.');
+        } catch (RecordNotFoundException $exception) {
+            self::assertSame('007', $exception->id);
+        }
+        try {
+            $currencies->updateAndFetch('', ['name' => 'Nobody']);
+            self::fail('Expected an invalid ID.');
+        } catch (InvalidArgumentException $exception) {
+            self::assertStringContainsString('non-empty ID', $exception->getMessage());
         }
         self::assertSame(
             ['Renamed', 'Euro'],
@@ -492,11 +449,11 @@ final class UpdateOrFailTest extends TestCase
         )');
         $this->connection->insert('articles', ['id' => 4, 'title' => 'Typed']);
         $articles = new Repository(
-            $this->connection,
+            $this->db,
             Mapping::of(WriteArticle::class, 'articles', softDeleteColumn: 'deleted_at'),
         );
 
-        $article = $articles->updateOrFail(4, ['status' => WriteArticleStatus::Published, 'featured' => true]);
+        $article = $articles->updateAndFetch(4, ['status' => WriteArticleStatus::Published, 'featured' => true]);
 
         self::assertInstanceOf(WriteArticle::class, $article);
         self::assertSame(4, $article->id);

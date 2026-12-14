@@ -39,18 +39,36 @@ final class UnknownName
             return null;
         }
 
+        $name = strtolower($name);
         $nearest = null;
         $distance = max(1, intdiv(strlen($name), 3)) + 1;
         foreach ($known as $candidate) {
             if (strlen($candidate) > self::COMPARED_LENGTH) {
                 continue;
             }
-            $edits = levenshtein(strtolower($name), strtolower($candidate));
+            $edits = self::distance($name, strtolower($candidate));
             if ($edits < $distance) {
                 [$nearest, $distance] = [$candidate, $edits];
             }
         }
 
         return $nearest;
+    }
+
+    /** A single swap of adjacent letters counts as one typo. */
+    private static function distance(string $name, string $candidate): int
+    {
+        $edits = levenshtein($name, $candidate);
+        if ($edits !== 2 || strlen($name) !== strlen($candidate)) {
+            return $edits;
+        }
+
+        $i = 0;
+        while ($name[$i] === $candidate[$i]) {
+            ++$i;
+        }
+        [$candidate[$i], $candidate[$i + 1]] = [$candidate[$i + 1], $candidate[$i]];
+
+        return $name === $candidate ? 1 : 2;
     }
 }

@@ -4,14 +4,17 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Internal;
 
+use Closure;
 use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Types\TypeProvider;
+use Generator;
 use InvalidArgumentException;
 use LogicException;
 
@@ -21,7 +24,7 @@ use LogicException;
  *
  * @internal
  */
-final class Database
+final class Sql
 {
     /** Budget for platforms without a known limit and for SQLite before 3.32. */
     private const int DEFAULT_PARAMETER_LIMIT = 900;
@@ -32,7 +35,9 @@ final class Database
     /** @var positive-int|null */
     private ?int $parameterLimit;
 
-    public function __construct(public readonly Connection $connection, ?int $parameterLimit = null)
+    private ?AbstractPlatform $platform = null;
+
+    public function __construct(private readonly Connection $connection, ?int $parameterLimit = null)
     {
         if ($parameterLimit !== null && $parameterLimit < 1) {
             throw new InvalidArgumentException('The parameter limit must be positive.');
@@ -43,7 +48,63 @@ final class Database
 
     public function platform(): AbstractPlatform
     {
-        return $this->connection->getDatabasePlatform();
+        return $this->platform ??= Session::run($this->connection, $this->connection->getDatabasePlatform(...));
+    }
+
+    public function builder(): QueryBuilder
+    {
+        return $this->connection->createQueryBuilder();
+    }
+
+    /** Runs a write built with the query builder. */
+    public function execute(QueryBuilder $query): int
+    {
+        return (int) Session::run($this->connection, $query->executeStatement(...));
+    }
+
+    public function lastInsertId(): int|string
+    {
+        return Session::run($this->connection, $this->connection->lastInsertId(...));
+    }
+
+    /**
+     * Runs a SELECT built with the query builder and reads its result.
+     *
+     * @template T
+     * @param Closure(Result): T $read
+     * @param string|null $alias The table whose rows a locking read locks; see executeLocked().
+     * @return T
+     */
+    public function fetch(QueryBuilder $query, Closure $read, bool $locked = false, ?string $alias = null): mixed
+    {
+        return Session::read(
+            $this->connection,
+            fn () => $locked ? $this->executeLocked($query, $alias) : $query->executeQuery(),
+            $read,
+        );
+    }
+
+    /**
+     * Free the result before hydration can run another query. Release each raw row as it is consumed.
+     *
+     * @return Generator<int, array<string, mixed>>
+     */
+    public function rows(QueryBuilder $query, bool $locked = false, ?string $alias = null): Generator
+    {
+        if ($query->getMaxResults() === 0) {
+            if ($locked) {
+                $this->assertTransaction();
+            }
+
+            return;
+        }
+
+        $rows = $this->fetch($query, static fn (Result $result) => $result->fetchAllAssociative(), $locked, $alias);
+        for ($index = 0, $count = count($rows); $index < $count; ++$index) {
+            $row = $rows[$index];
+            unset($rows[$index]);
+            yield $row;
+        }
     }
 
     public function dialect(): ?Dialect
@@ -72,7 +133,7 @@ final class Database
     {
         return $this->parameterLimit ??= match ($this->dialect()) {
             Dialect::MySQL, Dialect::PostgreSQL => 65535,
-            Dialect::SQLite => version_compare($this->connection->getServerVersion(), '3.32.0', '>=')
+            Dialect::SQLite => version_compare($this->serverVersion(), '3.32.0', '>=')
                 ? 32766
                 : self::DEFAULT_PARAMETER_LIMIT,
             null => self::DEFAULT_PARAMETER_LIMIT,
@@ -94,14 +155,46 @@ final class Database
     }
 
     /**
-     * A list of typed values as one DBAL list parameter: the values converted to their database form and the
-     * list type of their binding, or NULL when DBAL has no list type for that binding (booleans, large objects).
-     * One list parameter costs a fraction of one named parameter per value, and DBAL expands it to the same SQL.
+     * Bind an IN list as one DBAL array parameter when supported. Other bindings,
+     * including booleans, need one placeholder per item.
      *
+     * @param list<mixed> $values
+     * @param Closure(mixed, string|ArrayParameterType): string $bind
+     */
+    public function bindList(string $type, array $values, Closure $bind): string
+    {
+        $list = $this->listParameter($type, $values);
+        if ($list !== null) {
+            return '(' . $bind(...$list) . ')';
+        }
+
+        $parameters = [];
+        foreach ($values as $value) {
+            $parameters[] = $bind($value, $type);
+        }
+
+        return '(' . implode(', ', $parameters) . ')';
+    }
+
+    /**
+     * All key types accepted by KeyType support DBAL array parameters. The batch size
+     * already accounts for other bindings on this statement.
+     *
+     * @param non-empty-list<int|string> $keys
+     */
+    public function bindKeys(QueryBuilder $query, string $type, array $keys): void
+    {
+        $list = $this->listParameter($type, $keys)
+            ?? throw new LogicException('Key columns must support list parameters.');
+
+        $query->setParameter('br_keys', ...$list);
+    }
+
+    /**
      * @param list<mixed> $values
      * @return array{list<mixed>, ArrayParameterType}|null
      */
-    public function listParameter(string $type, array $values): ?array
+    private function listParameter(string $type, array $values): ?array
     {
         $dbalType = $this->types()->get($type);
         $listType = match ($dbalType->getBindingType()) {
@@ -116,12 +209,13 @@ final class Database
         }
 
         $platform = $this->platform();
-        $converted = [];
-        foreach ($values as $value) {
-            $converted[] = $dbalType->convertToDatabaseValue($value, $platform);
-        }
+        try {
+            $convert = static fn (mixed $value) => $dbalType->convertToDatabaseValue($value, $platform);
 
-        return [$converted, $listType];
+            return [array_map($convert, $values), $listType];
+        } catch (DbalException $e) {
+            throw Session::translate($e);
+        }
     }
 
     /** Row locks end with the transaction that holds them; outside one they would end with their statement. */
@@ -138,7 +232,7 @@ final class Database
      * PostgreSQL cannot lock the nullable side of an outer join; MariaDB and MySQL 5.7 have no OF
      * and also lock the rows the statement joins. SQLite has no row locks and runs the plain SELECT.
      */
-    public function executeLocked(QueryBuilder $query, ?string $alias = null): Result
+    private function executeLocked(QueryBuilder $query, ?string $alias): Result
     {
         $this->assertTransaction();
         $dialect = $this->dialect();
@@ -153,7 +247,12 @@ final class Database
             );
         }
 
-        return (clone $query)->forUpdate()->executeQuery();
+        return $query->forUpdate()->executeQuery();
+    }
+
+    private function serverVersion(): string
+    {
+        return Session::run($this->connection, $this->connection->getServerVersion(...));
     }
 
     /**
@@ -165,7 +264,7 @@ final class Database
     private function mysqlLocksOneTable(): bool
     {
         return $this->platform() instanceof MySQLPlatform
-            && version_compare($this->connection->getServerVersion(), '8.0.1', '>=');
+            && version_compare($this->serverVersion(), '8.0.1', '>=');
     }
 
     public function assertParameters(int $count): void
@@ -211,80 +310,8 @@ final class Database
     public function inList(QueryBuilder $query, string $field, string $type, array $keys): string
     {
         $this->assertParameters(self::boundCount($query) + count($keys));
-        $list = $this->listParameter($type, $keys);
-        if ($list !== null) {
-            return $field . ' IN (' . $query->createNamedParameter($list[0], $list[1]) . ')';
-        }
 
-        $parameters = [];
-        foreach ($keys as $key) {
-            $parameters[] = $query->createNamedParameter($key, $type);
-        }
-
-        return $field . ' IN (' . implode(', ', $parameters) . ')';
-    }
-
-    /**
-     * INSERT of rows with positional parameters, optionally aliasing the target table.
-     *
-     * @param non-empty-list<string> $columns
-     */
-    public function insertSql(string $table, array $columns, int $rows, ?string $alias = null): string
-    {
-        $tuple = '(' . implode(', ', array_fill(0, count($columns), '?')) . ')';
-
-        return 'INSERT INTO ' . $this->quote($table) . ($alias === null ? '' : ' AS ' . $this->quote($alias))
-            . ' (' . implode(', ', array_map($this->quote(...), $columns)) . ') VALUES '
-            . implode(', ', array_fill(0, $rows, $tuple));
-    }
-
-    /**
-     * What turns an INSERT into an upsert: on a conflict over the key, the given columns of the
-     * existing row take their new values, or with none the row stays unchanged. MySQL binds the
-     * new values again after the rows; PostgreSQL and SQLite read them from the proposed row,
-     * which the INSERT keeps apart from a table named "excluded" by aliasing its own table.
-     *
-     * @param string $feature What the upsert writes, for the error on a platform without upserts.
-     * @param non-empty-list<string> $key The conflict target; MySQL reacts to a conflict over any unique index.
-     * @param array<string, array{mixed, string}> $updates The new value and DBAL type of each updated column.
-     * @return array{?string, string, list<mixed>, list<string>} The alias for insertSql(), the clause that
-     *         follows the INSERT, and the parameters with types that the clause binds.
-     */
-    public function upsertClause(string $feature, array $key, array $updates): array
-    {
-        if ($this->requireDialect($feature) === Dialect::MySQL) {
-            $assignments = [];
-            $parameters = [];
-            $types = [];
-            foreach ($updates as $column => [$value, $type]) {
-                $assignments[] = $this->quote($column) . ' = ?';
-                $parameters[] = $value;
-                $types[] = $type;
-            }
-            // Assigning a key column to itself leaves the existing row unchanged, and MySQL then
-            // reports it as unaffected (without CLIENT_FOUND_ROWS): affected rows count insertions.
-            $unchanged = $this->quote($key[0]) . ' = ' . $this->quote($key[0]);
-
-            return [
-                null,
-                ' ON DUPLICATE KEY UPDATE ' . ($assignments === [] ? $unchanged : implode(', ', $assignments)),
-                $parameters,
-                $types,
-            ];
-        }
-
-        $assignments = [];
-        foreach (array_keys($updates) as $column) {
-            $assignments[] = $this->quote($column) . ' = excluded.' . $this->quote($column);
-        }
-
-        return [
-            'br_target',
-            ' ON CONFLICT (' . implode(', ', array_map($this->quote(...), $key)) . ')'
-                . ($assignments === [] ? ' DO NOTHING' : ' DO UPDATE SET ' . implode(', ', $assignments)),
-            [],
-            [],
-        ];
+        return $field . ' IN ' . $this->bindList($type, $keys, $query->createNamedParameter(...));
     }
 
     /**

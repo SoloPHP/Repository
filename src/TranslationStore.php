@@ -7,56 +7,47 @@ namespace Solo\Repository;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
-use Solo\Repository\Internal\Database;
+use Solo\Repository\Internal\Insert;
 use Solo\Repository\Internal\Locale;
+use Solo\Repository\Internal\PrimaryKey;
 use Solo\Repository\Internal\RowMapper;
+use Solo\Repository\Internal\Sql;
 use UnexpectedValueException;
 
 final readonly class TranslationStore
 {
     private Translations $translations;
-
-    /** @var RowMapper<object> */
-    private RowMapper $mapper;
+    private Sql $sql;
+    private PrimaryKey $key;
 
     /**
      * @internal Obtain translation stores from Repository::translations().
-     * @param Mapping<object> $mapping
+     * @param RowMapper<object> $mapper
      */
-    public function __construct(private Database $db, private Mapping $mapping)
+    public function __construct(private Database $db, private RowMapper $mapper)
     {
-        if ($mapping->translations === null) {
-            throw new LogicException('A translation store requires translation metadata.');
-        }
-
-        $this->translations = $mapping->translations;
-        $this->mapper = new RowMapper($mapping, $db);
+        $this->sql = $db->sql;
+        $mapping = $mapper->mapping;
+        $this->translations = $mapping->translations
+            ?? throw new LogicException('A translation store requires translation metadata.');
+        $this->key = $mapper->key('Translations');
     }
 
     /** @return array<string, string|null>|null */
     public function get(int|string $id, string $locale): ?array
     {
-        $id = $this->mapper->id($id);
+        $id = $this->key->normalize($id);
         $locale = (new Locale($locale))->locale;
-        $sql = 'SELECT ' . $this->fieldList()
-            . ' FROM ' . $this->db->quote($this->translations->table)
-            . ' WHERE ' . $this->db->quote($this->translations->foreignKey) . ' = ?'
-            . ' AND ' . $this->db->quote($this->translations->localeColumn) . ' = ?';
-        $result = $this->db->connection->executeQuery($sql, [$id, $locale], [$this->idType(), Types::STRING]);
-
-        try {
-            $row = $result->fetchAssociative();
-            if ($row === false) {
-                return null;
-            }
-
-            /** @var array<string, string|null> $converted Translated columns convert to strings or NULL. */
-            $converted = $this->mapper->convert($row);
-
-            return $converted;
-        } finally {
-            $result->free();
+        $sql = 'SELECT ' . $this->fieldList() . $this->fromLocale();
+        $row = $this->db->fetchOne($sql, [$id, $locale], [$this->key->type, Types::STRING]);
+        if ($row === null) {
+            return null;
         }
+
+        /** @var array<string, string|null> $converted Translated columns convert to strings or NULL. */
+        $converted = $this->mapper->convert($row);
+
+        return $converted;
     }
 
     /**
@@ -66,19 +57,14 @@ final readonly class TranslationStore
      */
     public function all(int|string $id): array
     {
-        $id = $this->mapper->id($id);
+        $id = $this->key->normalize($id);
         $localeColumn = $this->translations->localeColumn;
-        $locale = $this->db->quote($localeColumn);
+        $locale = $this->sql->quote($localeColumn);
         $sql = 'SELECT ' . $locale . ', ' . $this->fieldList()
-            . ' FROM ' . $this->db->quote($this->translations->table)
-            . ' WHERE ' . $this->db->quote($this->translations->foreignKey) . ' = ?'
+            . ' FROM ' . $this->sql->quote($this->translations->table)
+            . ' WHERE ' . $this->sql->quote($this->translations->foreignKey) . ' = ?'
             . ' ORDER BY ' . $locale;
-        $result = $this->db->connection->executeQuery($sql, [$id], [$this->idType()]);
-        try {
-            $rows = $result->fetchAllAssociative();
-        } finally {
-            $result->free();
-        }
+        $rows = $this->db->fetchAll($sql, [$id], [$this->key->type]);
 
         $translations = [];
         foreach ($rows as $row) {
@@ -103,7 +89,7 @@ final readonly class TranslationStore
      */
     public function save(int|string $id, string $locale, array $patch): void
     {
-        $id = $this->mapper->id($id);
+        $id = $this->key->normalize($id);
         $locale = (new Locale($locale))->locale;
         $this->validatePatch($patch);
         if ($patch !== []) {
@@ -121,7 +107,7 @@ final readonly class TranslationStore
      */
     public function seed(int|string $id, array $locales, array $values): int
     {
-        $id = $this->mapper->id($id);
+        $id = $this->key->normalize($id);
         $locales = $this->distinctLocales($locales);
         $this->validatePatch($values);
         if ($locales === [] || $values === []) {
@@ -133,17 +119,17 @@ final readonly class TranslationStore
 
     public function delete(int|string $id, string $locale): int
     {
-        $id = $this->mapper->id($id);
+        $id = $this->key->normalize($id);
         $locale = (new Locale($locale))->locale;
-        $sql = 'DELETE FROM ' . $this->db->quote($this->translations->table)
-            . ' WHERE ' . $this->db->quote($this->translations->foreignKey) . ' = ?'
-            . ' AND ' . $this->db->quote($this->translations->localeColumn) . ' = ?';
 
-        return (int) $this->db->connection->executeStatement(
-            $sql,
-            [$id, $locale],
-            [$this->idType(), Types::STRING],
-        );
+        return $this->db->execute('DELETE' . $this->fromLocale(), [$id, $locale], [$this->key->type, Types::STRING]);
+    }
+
+    private function fromLocale(): string
+    {
+        return ' FROM ' . $this->sql->quote($this->translations->table)
+            . ' WHERE ' . $this->sql->quote($this->translations->foreignKey) . ' = ?'
+            . ' AND ' . $this->sql->quote($this->translations->localeColumn) . ' = ?';
     }
 
     /**
@@ -167,7 +153,7 @@ final readonly class TranslationStore
     private function validatePatch(array $patch): void
     {
         foreach ($patch as $column => $value) {
-            if (!is_string($column) || !array_key_exists($column, $this->translations->columns)) {
+            if (!is_string($column) || !isset($this->translations->types[$column])) {
                 throw new InvalidArgumentException(
                     'A translation patch may contain only configured translated fields.',
                 );
@@ -190,59 +176,24 @@ final readonly class TranslationStore
      */
     private function upsert(int|string $id, array $locales, array $values, bool $update): int
     {
-        $updates = [];
-        if ($update) {
-            foreach ($values as $column => $value) {
-                $updates[$column] = [$value, $this->translations->columns[$column]];
-            }
+        $owner = $this->translations->foreignKey;
+        $language = $this->translations->localeColumn;
+        $types = [$owner => $this->key->type, $language => Types::STRING] + $this->translations->types;
+        $rows = [];
+        foreach ($locales as $locale) {
+            $rows[] = [$owner => $id, $language => $locale] + $values;
         }
-        $key = [$this->translations->foreignKey, $this->translations->localeColumn];
-        [$alias, $conflict, $updateParameters, $updateTypes] = $this->db->upsertClause(
+
+        return (new Insert($this->db, $this->translations->table, $types))->upsert(
+            $rows,
+            [$owner, $language],
+            $update ? $values : [],
             'Translation upserts',
-            $key,
-            $updates,
         );
-        $columns = [...$key, ...array_keys($values)];
-
-        $idType = $this->idType();
-        $statements = [];
-        foreach (array_chunk($locales, $this->db->batchSize(count($columns), count($updateParameters))) as $chunk) {
-            $parameters = [];
-            $types = [];
-            foreach ($chunk as $locale) {
-                array_push($parameters, $id, $locale);
-                array_push($types, $idType, Types::STRING);
-                foreach ($values as $column => $value) {
-                    $parameters[] = $value;
-                    $types[] = $this->translations->columns[$column];
-                }
-            }
-            $statements[] = [
-                $this->db->insertSql($this->translations->table, $columns, count($chunk), $alias) . $conflict,
-                [...$parameters, ...$updateParameters],
-                [...$types, ...$updateTypes],
-            ];
-        }
-
-        $execute = function () use ($statements): int {
-            $affected = 0;
-            foreach ($statements as [$sql, $parameters, $types]) {
-                $affected += (int) $this->db->connection->executeStatement($sql, $parameters, $types);
-            }
-
-            return $affected;
-        };
-
-        return count($statements) > 1 ? $this->db->connection->transactional($execute) : $execute();
     }
 
     private function fieldList(): string
     {
-        return implode(', ', array_map($this->db->quote(...), array_keys($this->translations->columns)));
-    }
-
-    private function idType(): string
-    {
-        return $this->mapping->columnType($this->mapping->requirePrimaryKey('Translations'));
+        return implode(', ', array_map($this->sql->quote(...), $this->translations->columns));
     }
 }

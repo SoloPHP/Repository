@@ -50,7 +50,7 @@ final class ModelMappingTest extends TestCase
             'priority' => Types::BIGINT,
             'total' => Types::DECIMAL,
         ], $mapping->columns);
-        self::assertSame(Types::STRING, $mapping->fieldType('note'));
+        self::assertSame(Types::TEXT, $mapping->fieldType('note'));
     }
 
     public function testTheHydratorBuildsTheModelFromTheConvertedRow(): void
@@ -182,7 +182,6 @@ final class ModelMappingTest extends TestCase
             $model::class,
             table: 'codes',
             primaryKey: 'code',
-            generatedId: false,
             softDeleteColumn: 'deleted_at',
         );
 
@@ -276,9 +275,9 @@ final class ModelMappingTest extends TestCase
         yield 'except without a default' => [['except' => ['legacy', 'number']]];
         yield 'except with a type' => [['types' => ['total' => Types::DECIMAL, 'legacy' => Types::TEXT]]];
         yield 'except of a translated field' => [['except' => ['legacy', 'note']]];
-        yield 'translated field of no parameter' => [['translated' => ['note' => Types::STRING, 'missing' => Types::STRING]]];
-        yield 'translated field that cannot be NULL' => [['translated' => ['number' => Types::STRING]]];
-        yield 'translated field that is not a string' => [['translated' => ['priority' => Types::STRING]]];
+        yield 'translated field of no parameter' => [['translated' => ['note', 'missing']]];
+        yield 'translated field that cannot be NULL' => [['translated' => ['number']]];
+        yield 'translated field that is not a string' => [['translated' => ['priority']]];
         yield 'invalid column of the mapping' => [['primaryKey' => 'missing']];
     }
 
@@ -309,13 +308,13 @@ final class ModelMappingTest extends TestCase
     /**
      * @param array<mixed> $types
      * @param array<mixed> $except
-     * @param array<string, string> $translated
+     * @param list<string> $translated
      * @return Mapping<ModelOrder>
      */
     private function orders(
         array $types = ['total' => Types::DECIMAL],
         array $except = ['legacy'],
-        array $translated = ['note' => Types::STRING],
+        array $translated = ['note'],
         ?string $primaryKey = 'id',
     ): Mapping {
         /** @var array<string, string> $types */

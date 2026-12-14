@@ -15,7 +15,7 @@ use Solo\Repository\Internal\Identifier;
 final readonly class Filter
 {
     /**
-     * @param list<array<string, mixed>|self> $parts Empty only for all() of nothing.
+     * @param list<array<string, mixed>|self> $parts
      */
     private function __construct(
         /** @internal */
@@ -30,6 +30,25 @@ final readonly class Filter
     }
 
     /**
+     * Combine a map of field comparisons and named filters with AND.
+     * A filter's key is only a label. Other keys are ordinary field conditions.
+     *
+     * @param array<array-key, mixed> $criteria
+     */
+    public static function fromArray(array $criteria): self
+    {
+        $parts = [];
+        foreach ($criteria as $key => $value) {
+            if (!is_string($key)) {
+                throw new InvalidArgumentException('Filter::fromArray() requires string keys.');
+            }
+            $parts[] = $value instanceof self ? $value : [$key => $value];
+        }
+
+        return self::all(...$parts);
+    }
+
+    /**
      * Every part holds. Without parts nothing is asked, as with empty criteria: a read sees every
      * visible row, and a write, which requires a filter, rejects it. So conditions collected into
      * a list need no guard for the list being empty.
@@ -41,13 +60,13 @@ final readonly class Filter
         return new self(FilterOperator::All, array_values($parts));
     }
 
-    /** @param array<string, mixed>|self ...$parts */
+    /**
+     * At least one part holds. Without parts no row matches.
+     *
+     * @param array<string, mixed>|self ...$parts
+     */
     public static function any(array|self ...$parts): self
     {
-        if ($parts === []) {
-            throw new InvalidArgumentException('Filter::any() requires at least one part.');
-        }
-
         return new self(FilterOperator::Any, array_values($parts));
     }
 

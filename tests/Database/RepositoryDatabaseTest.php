@@ -6,19 +6,27 @@ namespace Solo\Repository\Tests\Database;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception\CommitFailedRollbackOnly;
+use Doctrine\DBAL\Exception\ConnectionLost;
 use Doctrine\DBAL\Exception\DeadlockException;
-use Doctrine\DBAL\Exception\DriverException;
-use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
-use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\TransactionIsolationLevel;
 use Doctrine\DBAL\Types\Types;
+use DomainException;
+use PHPUnit\Framework\Attributes\TestWith;
+use Solo\Repository\Database;
+use Solo\Repository\DatabaseException;
 use Solo\Repository\Like;
 use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
 use Solo\Repository\Repository;
+use Solo\Repository\RetryableTransactionException;
+use Solo\Repository\Tests\Fixtures\NamedSavepointConnection;
+use Solo\Repository\Tests\Fixtures\RollbackOnlyConnection;
+use Solo\Repository\UniqueConstraintViolationException;
 use Solo\Repository\Visibility;
 
 final class RepositoryDatabaseTest extends DatabaseTestCase
@@ -42,17 +50,44 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         $items->addColumn('deleted_at', Types::DATETIME_IMMUTABLE, ['notnull' => false]);
         $this->createSchema($schema);
 
-        $this->repository = new Repository($this->connection, $this->mapping());
+        $this->repository = new Repository($this->db, $this->mapping());
         $this->log->reset();
+    }
+
+    public function testPublicSqlAndRepositoryUseOneTransactionAndTypedPairs(): void
+    {
+        $this->db->transaction(function (): void {
+            $id = $this->repository->insertAndGetId(['sku' => 'one', 'active' => false]);
+            self::assertSame('one', $this->db->fetchValue(
+                'SELECT sku FROM repo_repository_items WHERE id = :id',
+                ['id' => $id],
+                ['id' => \Solo\Repository\Type::Integer],
+            ));
+            self::assertSame([$id => false], $this->repository->forUpdate()->pairs('id', 'active'));
+            try {
+                $this->db->transaction(fn () => $this->db->execute(
+                    'INSERT INTO repo_repository_items (sku) VALUES (?)',
+                    ['one'],
+                ));
+                self::fail('Expected a duplicate SKU.');
+            } catch (UniqueConstraintViolationException $error) {
+                self::assertInstanceOf(\Doctrine\DBAL\Exception\UniqueConstraintViolationException::class, $error->getPrevious());
+            }
+            self::assertTrue($this->db->inTransaction());
+            self::assertSame(1, $this->repository->count());
+        });
+
+        self::assertFalse($this->db->inTransaction());
+        self::assertSame('one', $this->repository->first()->sku);
     }
 
     public function testCrudReturnsTypedGeneratedAndExplicitIdsWithoutHiddenReads(): void
     {
-        $id = $this->repository->insertGetId(['sku' => 'generated']);
+        $id = $this->repository->insertAndGetId(['sku' => 'generated']);
         self::assertIsInt($id);
         self::assertGreaterThan(0, $id);
         $explicitId = $id + 1000;
-        self::assertSame($explicitId, $this->repository->insertGetId([
+        self::assertSame($explicitId, $this->repository->insertAndGetId([
             'id' => (string) $explicitId,
             'sku' => 'explicit',
         ]));
@@ -61,33 +96,33 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         self::assertSame(1, $this->repository->delete($explicitId));
         self::assertSame([], $this->log->selects());
 
-        self::assertSame('updated', $this->repository->read()->find((string) $id)->sku);
-        self::assertNull($this->repository->read()->find($explicitId));
-        self::assertSame(2, $this->repository->read()->count());
+        self::assertSame('updated', $this->repository->find((string) $id)->sku);
+        self::assertNull($this->repository->find($explicitId));
+        self::assertSame(2, $this->repository->count());
     }
 
     public function testEmptyInsertUsesDatabaseDefaultAndReturnsGeneratedId(): void
     {
-        $id = $this->repository->insertGetId([]);
+        $id = $this->repository->insertAndGetId([]);
 
         self::assertIsInt($id);
         self::assertGreaterThan(0, $id);
         self::assertCount(1, $this->log->queries);
         self::assertStringStartsWith('INSERT', $this->log->queries[0]['sql']);
-        self::assertSame('from-default', $this->repository->read()->find($id)->sku);
+        self::assertSame('from-default', $this->repository->find($id)->sku);
     }
 
     public function testDecimalBooleanDateAndJsonRoundTripAndPatchKeepsOmittedFields(): void
     {
         $date = new DateTimeImmutable('2026-01-02 03:04:05', new DateTimeZone('UTC'));
-        $id = $this->repository->insertGetId([
+        $id = $this->repository->insertAndGetId([
             'sku' => 'typed',
             'amount' => '12.30',
             'active' => false,
             'occurred_at' => $date,
             'metadata' => ['enabled' => true, 'tags' => ['a', 'b'], 'label' => 'Стіл'],
         ]);
-        $item = $this->repository->read()->find($id);
+        $item = $this->repository->find($id);
 
         self::assertSame('12.30', $item->amount);
         self::assertFalse($item->active);
@@ -98,7 +133,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         self::assertSame('Стіл', $item->metadata['label']);
 
         self::assertSame(1, $this->repository->update($id, ['amount' => null, 'active' => true]));
-        $updated = $this->repository->read()->find($id);
+        $updated = $this->repository->find($id);
         self::assertNull($updated->amount);
         self::assertTrue($updated->active);
         self::assertSame('typed', $updated->sku);
@@ -119,9 +154,9 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             ['sku' => 'b', 'amount' => '2.00', 'active' => false, 'occurred_at' => $dates[1]],
             ['sku' => 'c', 'amount' => '3.25', 'active' => true, 'occurred_at' => $dates[2]],
         ]);
-        $read = $this->repository->read();
+        $read = $this->repository;
         $skus = static fn (array $criteria): array => array_column(
-            $read->rows(['sku'], $criteria, ['sku' => 'ASC']),
+            $read->where($criteria)->rows(['sku'], ['sku' => 'ASC']),
             'sku',
         );
 
@@ -140,7 +175,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         // A single-byte character set on MySQL and MariaDB; PostgreSQL ignores the option.
         $patterns->addColumn('latin', Types::STRING, ['length' => 20, 'platformOptions' => ['charset' => 'latin1']]);
         $this->createSchema($schema);
-        $repository = new Repository($this->connection, new Mapping(
+        $repository = new Repository($this->db, new Mapping(
             table: 'repo_repository_patterns',
             columns: ['id' => Types::INTEGER, 'code' => Types::STRING, 'latin' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
@@ -149,11 +184,11 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             static fn (string $value): array => ['code' => $value, 'latin' => $value],
             ['50%', '50x', 'a_b', 'axb', 'C:\\dir', 'C:dir', 'end\\'],
         ));
-        $read = $repository->read();
+        $read = $repository;
         $assertMatches = static function () use ($read): void {
             foreach (['code', 'latin'] as $field) {
                 $values = static fn (string $operator, string $pattern): array => array_column(
-                    $read->rows([$field], [$field . ' ' . $operator => $pattern], ['id' => 'ASC']),
+                    $read->where([$field . ' ' . $operator => $pattern])->rows([$field], ['id' => 'ASC']),
                     $field,
                 );
                 self::assertSame(['50%', '50x'], $values('LIKE', '50%'));
@@ -168,7 +203,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         };
 
         $assertMatches();
-        if ($this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform) {
+        if ($this->isMySQL()) {
             // In this mode MySQL has no default LIKE escape, MariaDB none for single-byte character
             // sets, and both read the string '\\' as two characters.
             $mode = $this->connection->fetchOne('SELECT @@SESSION.sql_mode');
@@ -191,7 +226,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         $files->setPrimaryKey(['id']);
         $files->addColumn('payload', Types::BINARY, ['length' => 20]);
         $this->createSchema($schema);
-        $repository = new Repository($this->connection, new Mapping(
+        $repository = new Repository($this->db, new Mapping(
             table: 'repo_repository_files',
             columns: ['id' => Types::INTEGER, 'payload' => Types::BINARY],
             hydrate: static fn(array $row): object => (object) $row,
@@ -199,40 +234,40 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         $repository->insertMany([['payload' => '50%'], ['payload' => '50x']]);
 
         // PostgreSQL escapes with "\" without an ESCAPE clause, which would make it compare bytea with text.
-        self::assertSame(2, $repository->read()->count(['payload LIKE' => '50%']));
-        self::assertSame(1, $repository->read()->count(['payload LIKE' => Like::startsWith('50%')]));
+        self::assertSame(2, $repository->where(['payload LIKE' => '50%'])->count());
+        self::assertSame(1, $repository->where(['payload LIKE' => Like::startsWith('50%')])->count());
     }
 
     public function testSoftDeleteVisibilityRestorePurgeAndFilteredKeyset(): void
     {
-        $repository = new Repository($this->connection, $this->mapping(true));
+        $repository = new Repository($this->db, $this->mapping(true));
         self::assertSame(4, $repository->insertMany([
             ['sku' => 'first', 'active' => true],
             ['sku' => 'deleted', 'active' => true],
             ['sku' => 'inactive', 'active' => false],
             ['sku' => 'last', 'active' => true],
         ]));
-        $ids = array_column($repository->read()->rows(['id'], orderBy: ['id' => 'ASC']), 'id');
+        $ids = array_column($repository->rows(['id'], orderBy: ['id' => 'ASC']), 'id');
 
         self::assertSame(1, $repository->delete($ids[1]));
-        self::assertNull($repository->read()->find($ids[1]));
-        $deleted = $repository->read()->withVisibility(Visibility::Deleted)->find($ids[1]);
+        self::assertNull($repository->find($ids[1]));
+        $deleted = $repository->withVisibility(Visibility::Deleted)->find($ids[1]);
         self::assertInstanceOf(DateTimeImmutable::class, $deleted->deleted_at);
         self::assertSame(0, $repository->delete($ids[1]));
         self::assertEquals(
             $deleted->deleted_at,
-            $repository->read()->withVisibility(Visibility::All)->find($ids[1])->deleted_at,
+            $repository->withVisibility(Visibility::All)->find($ids[1])->deleted_at,
         );
         self::assertSame(0, $repository->update($ids[1], ['sku' => 'hidden']));
 
-        $items = iterator_to_array($repository->read()->iterateById(['active' => true], batchSize: 1));
+        $items = iterator_to_array($repository->where(['active' => true])->iterateById(batchSize: 1));
         self::assertSame([$ids[0], $ids[3]], array_column($items, 'id'));
         self::assertSame(1, $repository->restore($ids[1]));
         self::assertSame(0, $repository->restore($ids[1]));
-        self::assertNull($repository->read()->find($ids[1])->deleted_at);
+        self::assertNull($repository->find($ids[1])->deleted_at);
         self::assertSame(1, $repository->delete($ids[1]));
         self::assertSame(1, $repository->purge($ids[1]));
-        self::assertNull($repository->read()->withVisibility(Visibility::All)->find($ids[1]));
+        self::assertNull($repository->withVisibility(Visibility::All)->find($ids[1]));
     }
 
     public function testParameterBudgetSplitsBulkAndLateFailureRollsBackEarlierChunk(): void
@@ -242,7 +277,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             $rows[] = ['sku' => 'item-' . $index, 'active' => true];
         }
         $rows[] = ['sku' => 'item-0', 'active' => false];
-        $repository = new Repository($this->connection, $this->mapping(), parameterLimit: 900);
+        $repository = new Repository(Database::fromDbal($this->connection, parameterLimit: 900), $this->mapping());
 
         try {
             $repository->insertMany($rows, batchSize: 1000);
@@ -256,8 +291,134 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             self::assertCount(900, $inserts[0]['params']);
             self::assertCount(2, $inserts[1]['params']);
             self::assertFalse($this->connection->isTransactionActive());
-            self::assertSame(0, $this->repository->read()->count());
+            self::assertSame(0, $this->repository->count());
         }
+    }
+
+    public function testAServerRollbackInsideNestedTransactionsKeepsTheOriginalFailure(): void
+    {
+        if (!$this->isMySQL()) {
+            self::assertTrue($this->isPostgreSQL());
+
+            return;
+        }
+        $fail = function (): never {
+            $this->repository->insert(['sku' => 'inner']);
+            $this->deadlock();
+        };
+        $nested = function () use ($fail): void {
+            $this->repository->insert(['sku' => 'outer']);
+            $this->db->transaction($fail);
+        };
+        $dbalNested = fn () => $this->connection->transactional($fail);
+
+        foreach ([
+            fn () => $this->db->transaction($nested),
+            fn () => $this->db->transaction(fn () => $this->db->transaction($nested)),
+            fn () => $this->connection->transactional($nested),
+            fn () => $this->db->transaction($dbalNested),
+            fn () => $this->db->transaction(fn () => $this->db->transaction($dbalNested)),
+            fn () => $this->connection->transactional(fn () => $this->db->transaction($dbalNested)),
+        ] as $operation) {
+            $error = self::assertThrows(RetryableTransactionException::class, null, $operation);
+            self::assertInstanceOf(DeadlockException::class, $error->getPrevious());
+            self::assertFalse($this->db->inTransaction());
+            self::assertFalse($this->connection->getNativeConnection()->inTransaction());
+
+            // The connection stays usable for a retry.
+            $this->db->transaction(fn () => $this->db->transaction(
+                fn () => $this->repository->insert(['sku' => 'retried']),
+            ));
+            self::assertSame(['retried'], $this->repository->pluck('sku'));
+            $this->repository->purgeBy(['sku' => 'retried']);
+        }
+    }
+
+    #[TestWith([Connection::class])]
+    #[TestWith([RollbackOnlyConnection::class])]
+    public function testAnOuterTransactionCannotCommitAfterAServerRollbackInsideANestedOne(
+        string $wrapperClass,
+    ): void {
+        if (!$this->isMySQL()) {
+            self::assertTrue($this->isPostgreSQL());
+
+            return;
+        }
+        $db = Database::fromDbal($this->otherConnection($wrapperClass));
+        $items = new Repository($db, $this->mapping());
+        try {
+            $db->transaction(function () use ($db, $items): void {
+                $items->insert(['sku' => 'lost']);
+                try {
+                    $db->transaction(fn () => $this->deadlock($db));
+                } catch (RetryableTransactionException) {
+                    $items->insert(['sku' => 'partial']);
+                }
+            });
+            self::fail('A transaction that lost its first writes must not commit.');
+        } catch (DatabaseException $error) {
+            self::assertSame(0, $this->repository->count());
+            self::assertInstanceOf(CommitFailedRollbackOnly::class, $error->getPrevious());
+        }
+
+        self::assertFalse($db->inTransaction());
+    }
+
+    public function testAFailedNestedTransactionKeepsTheOuterOneWithCustomSavepointNames(): void
+    {
+        $connection = $this->otherConnection(NamedSavepointConnection::class);
+        $db = Database::fromDbal($connection);
+        $items = new Repository($db, $this->mapping());
+
+        $db->transaction(static function () use ($db, $items): void {
+            $items->insert(['sku' => 'before']);
+            try {
+                $db->transaction(static function () use ($items): never {
+                    $items->insert(['sku' => 'inner']);
+                    throw new DomainException('Cancelled');
+                });
+            } catch (DomainException) {
+                $items->insert(['sku' => 'after']);
+            }
+        });
+
+        self::assertSame(0, $connection->getTransactionNestingLevel());
+        self::assertSame(['before', 'after'], $this->repository->pluck('sku', orderBy: ['id' => 'ASC']));
+    }
+
+    public function testALostConnectionAfterAServerRollbackDoesNotBlockTheNextTransaction(): void
+    {
+        if (!$this->isMySQL()) {
+            self::assertTrue($this->isPostgreSQL());
+
+            return;
+        }
+        try {
+            $this->db->transaction(function (): void {
+                try {
+                    $this->db->transaction($this->deadlock(...));
+                } catch (RetryableTransactionException) {
+                    $session = $this->db->fetchValue('SELECT CONNECTION_ID()');
+                    self::assertIsInt($session);
+                    $this->otherConnection()->executeStatement('KILL ' . $session);
+                    $this->repository->count();
+                }
+            });
+            self::fail('Expected the connection loss.');
+        } catch (DatabaseException $error) {
+            self::assertInstanceOf(ConnectionLost::class, $error->getPrevious());
+        }
+
+        $this->db->transaction(fn () => $this->repository->insert(['sku' => 'next']));
+        self::assertFalse($this->db->inTransaction());
+        self::assertSame(['next'], $this->repository->pluck('sku'));
+    }
+
+    /** InnoDB ends a deadlocked transaction on the server, savepoints included, unknown to DBAL. */
+    private function deadlock(?Database $db = null): never
+    {
+        ($db ?? $this->db)->execute('ROLLBACK');
+        throw new DeadlockException($this->createStub(\Doctrine\DBAL\Driver\Exception::class), null);
     }
 
     public function testBulkFailureRollsBackSavepointAndCallerCanContinueAndCommit(): void
@@ -272,7 +433,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
                 self::fail('Expected a unique violation inside the savepoint.');
             } catch (UniqueConstraintViolationException) {
                 self::assertTrue($this->connection->isTransactionActive());
-                self::assertFalse($this->repository->read()->exists(['sku' => 'inner']));
+                self::assertFalse($this->repository->where(['sku' => 'inner'])->exists());
             }
             $this->repository->insert(['sku' => 'outer-after']);
         });
@@ -280,13 +441,13 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         self::assertFalse($this->connection->isTransactionActive());
         self::assertSame(
             ['outer-before', 'outer-after'],
-            array_column($this->repository->read()->rows(['sku'], orderBy: ['id' => 'ASC']), 'sku'),
+            array_column($this->repository->rows(['sku'], orderBy: ['id' => 'ASC']), 'sku'),
         );
     }
 
     public function testLockForUpdateHoldsRowsUntilTheTransactionEnds(): void
     {
-        $id = $this->repository->insertGetId(['sku' => 'locked']);
+        $id = $this->repository->insertAndGetId(['sku' => 'locked']);
         $other = $this->otherConnection();
         $probe = 'SELECT id FROM repo_repository_items WHERE id = ?';
 
@@ -304,18 +465,18 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
     public function testLockingReadHoldsTheRowsItReadsUntilTheTransactionEnds(): void
     {
         $ids = [
-            $this->repository->insertGetId(['sku' => 'read']),
-            $this->repository->insertGetId(['sku' => 'existing']),
-            $this->repository->insertGetId(['sku' => 'untouched']),
+            $this->repository->insertAndGetId(['sku' => 'read']),
+            $this->repository->insertAndGetId(['sku' => 'existing']),
+            $this->repository->insertAndGetId(['sku' => 'untouched']),
         ];
         $other = $this->otherConnection();
         $probe = 'SELECT id FROM repo_repository_items WHERE id = ?';
 
         $this->connection->beginTransaction();
         try {
-            $read = $this->repository->read()->forUpdate();
+            $read = $this->repository->forUpdate();
             self::assertSame('read', $read->find($ids[0])->sku);
-            self::assertTrue($read->exists(['sku' => 'existing']));
+            self::assertTrue($read->where(['sku' => 'existing'])->exists());
             self::assertTrue(self::isLocked($other, $probe, [$ids[0]]));
             self::assertTrue(self::isLocked($other, $probe, [$ids[1]]));
             self::assertFalse(self::isLocked($other, $probe, [$ids[2]]));
@@ -329,7 +490,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
 
     public function testLockingReadNeverAnswersWithTheSnapshotOfAPlainRead(): void
     {
-        $id = $this->repository->insertGetId(['sku' => 'snapshot', 'amount' => '1.00']);
+        $id = $this->repository->insertAndGetId(['sku' => 'snapshot', 'amount' => '1.00']);
         $other = $this->otherConnection();
         $platform = $this->connection->getDatabasePlatform();
         // PostgreSQL, and MariaDB with snapshot isolation (its default since 11.6), refuse to lock
@@ -344,15 +505,16 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         $this->connection->beginTransaction();
         try {
             // The first plain read takes the snapshot the transaction then reads.
-            self::assertSame('1.00', $this->repository->read()->find($id)->amount);
+            self::assertSame('1.00', $this->repository->find($id)->amount);
             $other->executeStatement('UPDATE repo_repository_items SET amount = ? WHERE id = ?', ['2.00', $id]);
-            self::assertSame('1.00', $this->repository->read()->find($id)->amount);
+            self::assertSame('1.00', $this->repository->find($id)->amount);
 
             try {
-                $locked = $this->repository->read()->forUpdate()->find($id);
+                $locked = $this->repository->forUpdate()->find($id);
                 self::assertFalse($refuses, 'Expected a serialization failure.');
                 self::assertSame('2.00', $locked->amount);
-            } catch (DriverException $exception) {
+            } catch (DatabaseException $error) {
+                $exception = $error->getPrevious();
                 // The transaction has to start over; a READ COMMITTED one reads the new row instead.
                 self::assertTrue($refuses, $exception->getMessage());
                 self::assertTrue($postgres ? $exception instanceof DeadlockException : $exception->getCode() === 1020);
@@ -364,23 +526,23 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
 
     public function testUpsertInsertsOrUpdatesTheRowOfAUniqueKeyOnTheServer(): void
     {
-        $repository = new Repository($this->connection, $this->mapping(true));
+        $repository = new Repository($this->db, $this->mapping(true));
 
         $repository->upsert(['sku' => 'setting'], ['amount' => '1.00'], ['active' => true]);
-        $id = $repository->read()->findOneBy(['sku' => 'setting'])->id;
+        $id = $repository->where(['sku' => 'setting'])->first()->id;
         $repository->upsert(['sku' => 'setting'], ['amount' => '2.50'], ['active' => false]);
         $repository->upsert(['sku' => 'setting'], [], ['amount' => '9.00']);
-        $row = $repository->read()->find($id);
+        $row = $repository->find($id);
         self::assertSame('2.50', $row->amount);
         self::assertTrue($row->active);
-        self::assertSame(1, $repository->read()->count());
+        self::assertSame(1, $repository->count());
 
         // By primary key; a soft-deleted row is still the one holding its key.
         $repository->upsert(['id' => $id], ['metadata' => ['by' => 'id']]);
         $repository->delete($id);
         $repository->upsert(['sku' => 'setting'], ['amount' => '3.00']);
-        self::assertNull($repository->read()->find($id));
-        $deleted = $repository->read()->withVisibility(Visibility::Deleted)->find($id);
+        self::assertNull($repository->find($id));
+        $deleted = $repository->withVisibility(Visibility::Deleted)->find($id);
         self::assertSame('3.00', $deleted->amount);
         self::assertSame(['by' => 'id'], $deleted->metadata);
 
@@ -389,41 +551,41 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             static fn(string $sql): bool => str_starts_with($sql, 'INSERT'),
         ));
         self::assertCount(5, $upserts);
-        self::assertSame(1, $repository->read()->withVisibility(Visibility::All)->count());
+        self::assertSame(1, $repository->withVisibility(Visibility::All)->count());
     }
 
     public function testAggregatesAreTypedByTheFieldOnTheServer(): void
     {
-        $repository = new Repository($this->connection, $this->mapping(true));
+        $repository = new Repository($this->db, $this->mapping(true));
         $repository->insertMany([
             ['sku' => 'a', 'amount' => '12.30', 'occurred_at' => new DateTimeImmutable('2026-01-02 03:04:05')],
             ['sku' => 'b', 'amount' => '0.70', 'occurred_at' => new DateTimeImmutable('2026-03-04 05:06:07')],
             ['sku' => 'c', 'amount' => '5.00', 'occurred_at' => null],
         ]);
         $repository->deleteBy(['sku' => 'c']);
-        $query = $repository->read();
+        $query = $repository;
 
         self::assertSame('13.00', $query->sum('amount'));
         self::assertSame('0.70', $query->min('amount'));
         self::assertSame(6.5, $query->avg('amount'));
         self::assertSame('2026-03-04 05:06:07', $query->max('occurred_at')?->format('Y-m-d H:i:s'));
         self::assertSame('18.00', $query->withVisibility(Visibility::All)->sum('amount'));
-        self::assertSame('0', $query->sum('amount', ['sku' => 'missing']));
-        self::assertNull($query->max('occurred_at', ['sku' => 'missing']));
-        self::assertNull($query->avg('amount', ['sku' => 'missing']));
+        self::assertSame('0', $query->where(['sku' => 'missing'])->sum('amount'));
+        self::assertNull($query->where(['sku' => 'missing'])->max('occurred_at'));
+        self::assertNull($query->where(['sku' => 'missing'])->avg('amount'));
     }
 
     public function testPagesBreakTiesByTheKeyAndCountOnTheServer(): void
     {
-        $repository = new Repository($this->connection, $this->mapping(true));
+        $repository = new Repository($this->db, $this->mapping(true));
         $tied = new DateTimeImmutable('2026-01-02 03:04:05');
         // One statement each, so the generated keys follow the order of the rows.
         foreach (['a', 'b', 'c', 'd'] as $sku) {
-            $repository->insertGetId(['sku' => $sku, 'occurred_at' => $tied]);
+            $repository->insertAndGetId(['sku' => $sku, 'occurred_at' => $tied]);
         }
-        $repository->insertGetId(['sku' => 'e', 'occurred_at' => new DateTimeImmutable('2026-01-03 03:04:05')]);
+        $repository->insertAndGetId(['sku' => 'e', 'occurred_at' => new DateTimeImmutable('2026-01-03 03:04:05')]);
         $repository->deleteBy(['sku' => 'b']);
-        $read = $repository->read();
+        $read = $repository;
         $request = static fn(int $page): PageRequest => new PageRequest($page, 2, ['occurred_at' => 'DESC']);
 
         $pages = array_map(static fn(int $page) => $read->page($request($page)), [1, 2, 3]);
@@ -446,7 +608,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         $stocks->addColumn('quantity', Types::INTEGER);
         $stocks->setPrimaryKey(['product_id', 'store_code']);
         $this->createSchema($schema);
-        $repository = new Repository($this->connection, new Mapping(
+        $repository = new Repository($this->db, new Mapping(
             table: 'repo_repository_stocks',
             columns: ['product_id' => Types::INTEGER, 'store_code' => Types::STRING, 'quantity' => Types::INTEGER],
             hydrate: static fn(array $row): object => (object) $row,
@@ -460,7 +622,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
             ['product_id' => 2, 'store_code' => 'south', 'quantity' => 3],
             ['product_id' => 3, 'store_code' => 'north', 'quantity' => 8],
         ]);
-        $read = $repository->read();
+        $read = $repository;
         $keys = static fn($page): array => array_map(
             static fn(object $stock): string => $stock->product_id . ':' . $stock->store_code,
             $page->items,
@@ -478,7 +640,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
 
     public function testQueryBuilderMatchesUnquotedAliasReferencesOnTheServer(): void
     {
-        $repository = new Repository($this->connection, $this->mapping(true));
+        $repository = new Repository($this->db, $this->mapping(true));
         $repository->insertMany([
             ['sku' => 'a', 'amount' => '12.30', 'active' => true],
             ['sku' => 'b', 'amount' => '0.70', 'active' => true],
@@ -487,7 +649,7 @@ final class RepositoryDatabaseTest extends DatabaseTestCase
         ]);
         $repository->deleteBy(['sku' => 'd']);
 
-        $query = $repository->read()->queryBuilder('i', ['active' => true]);
+        $query = $repository->where(['active' => true])->dbalQuery('i');
         $row = $query->select('COUNT(*) AS items', 'SUM(i.amount) AS total')
             ->andWhere('i.sku <> ' . $query->createNamedParameter('b'))
             ->fetchAssociative();

@@ -16,7 +16,7 @@ final class FieldValueTest extends TestCase
     #[DataProvider('acceptedValues')]
     public function testValuesInTheTypeFormAreAccepted(string $type, mixed $value): void
     {
-        FieldValue::assert('field', $type, $value);
+        FieldValue::accept('field', $type, $value);
         $this->addToAssertionCount(1);
     }
 
@@ -46,7 +46,7 @@ final class FieldValueTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('Field "field" requires ' . $expected . '.');
-        FieldValue::assert('field', $type, $value);
+        FieldValue::accept('field', $type, $value);
     }
 
     public static function coercedValues(): iterable

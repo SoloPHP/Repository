@@ -13,22 +13,23 @@ use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
-use Solo\Repository\Internal\Database;
 use Solo\Repository\Internal\FieldResolver;
 use Solo\Repository\Internal\PredicateCompiler;
+use Solo\Repository\Internal\Sql;
 use Solo\Repository\Mapping;
 
 final class PredicateCompilerTest extends TestCase
 {
     private Connection $connection;
-    private Database $db;
+    private Sql $db;
     private Mapping $mapping;
 
     protected function setUp(): void
     {
         $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
-        $this->db = new Database($this->connection, 900);
+        $this->db = Database::fromDbal($this->connection, 900)->sql;
         $this->mapping = new Mapping(
             table: 'items',
             columns: [
@@ -221,6 +222,8 @@ final class PredicateCompilerTest extends TestCase
         yield 'scalar in' => [['id IN' => 1]];
         yield 'null in' => [['id IN' => [1, null]]];
         yield 'nested array in' => [['id IN' => [[1]]]];
+        yield 'filter in list' => [Filter::fromArray(['id IN' => [Filter::all()]])];
+        yield 'dotted field in input' => [Filter::fromArray(['items.id' => 1])];
         yield 'null not in' => [['id NOT IN' => [null]]];
         yield 'null greater' => [['price >' => null]];
         yield 'null like' => [['name LIKE' => null]];
@@ -319,10 +322,9 @@ final class PredicateCompilerTest extends TestCase
         self::assertSame([1], $this->executeIds($builder->where($sql)));
     }
 
-    public function testAnyRequiresAtLeastOnePart(): void
+    public function testAnyOfNothingMatchesNothing(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        Filter::any();
+        self::assertFalse($this->compiler($this->builder())->compile(Filter::any()));
     }
 
     public function testAllOfNothingAsksNothing(): void
@@ -366,7 +368,7 @@ final class PredicateCompilerTest extends TestCase
 
         self::assertIsString($sql);
         self::assertCount(2, $builder->getParameters());
-        self::assertSame(900, Database::boundCount($builder));
+        self::assertSame(900, Sql::boundCount($builder));
         self::assertSame([1], $this->executeIds($builder->andWhere($sql)));
     }
 
@@ -376,7 +378,7 @@ final class PredicateCompilerTest extends TestCase
         $builder->setParameter('existing', range(1, 899), ArrayParameterType::INTEGER);
         $builder->where('i.id IN (:existing)');
 
-        self::assertSame(899, Database::boundCount($builder));
+        self::assertSame(899, Sql::boundCount($builder));
         self::assertIsString($this->compiler($builder)->compile(['name' => 'Alpha']));
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('parameter limit');

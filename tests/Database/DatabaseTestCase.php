@@ -4,20 +4,26 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Tests\Database;
 
+use Closure;
 use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Logging\Middleware;
+use Doctrine\DBAL\Platforms\AbstractMySQLPlatform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Tools\DsnParser;
 use PDO;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use Solo\Repository\Database;
 use Solo\Repository\Tests\Fixtures\QueryLog;
+use Throwable;
 
 abstract class DatabaseTestCase extends TestCase
 {
     protected Connection $connection;
+    protected Database $db;
     protected QueryLog $log;
 
     /** @var list<string> */
@@ -54,7 +60,8 @@ abstract class DatabaseTestCase extends TestCase
         $configuration = new Configuration();
         $configuration->setMiddlewares([new Middleware($this->log)]);
         $this->connection = DriverManager::getConnection($parameters, $configuration);
-        $this->connection->executeQuery('SELECT 1')->free();
+        $this->db = Database::fromDbal($this->connection);
+        $this->db->fetchValue('SELECT 1');
     }
 
     protected function createSchema(Schema $schema): void
@@ -82,13 +89,49 @@ abstract class DatabaseTestCase extends TestCase
         }
     }
 
-    /** Another session on the same database, for observing locks held by the main connection. */
-    protected function otherConnection(): Connection
+    /**
+     * Another session on the same database, for observing locks held by the main connection.
+     *
+     * @param class-string<Connection> $wrapperClass
+     */
+    protected function otherConnection(string $wrapperClass = Connection::class): Connection
     {
-        $connection = DriverManager::getConnection($this->parameters);
+        $connection = DriverManager::getConnection(['wrapperClass' => $wrapperClass] + $this->parameters);
         $this->otherConnections[] = $connection;
 
         return $connection;
+    }
+
+    /**
+     * The exception an operation throws, which must be of the class and, when one is given, carry
+     * exactly the message.
+     *
+     * @param class-string<Throwable> $class
+     */
+    protected static function assertThrows(string $class, ?string $message, Closure $operation): Throwable
+    {
+        try {
+            $operation();
+        } catch (Throwable $exception) {
+            self::assertInstanceOf($class, $exception, $exception->getMessage());
+            if ($message !== null) {
+                self::assertSame($message, $exception->getMessage());
+            }
+
+            return $exception;
+        }
+
+        self::fail(sprintf('Expected %s.', $class));
+    }
+
+    protected function isMySQL(): bool
+    {
+        return $this->connection->getDatabasePlatform() instanceof AbstractMySQLPlatform;
+    }
+
+    protected function isPostgreSQL(): bool
+    {
+        return $this->connection->getDatabasePlatform() instanceof PostgreSQLPlatform;
     }
 
     protected function tearDown(): void

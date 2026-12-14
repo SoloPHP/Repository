@@ -5,10 +5,6 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use DateTimeImmutable;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
@@ -16,29 +12,23 @@ use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
+use Solo\Repository\Database;
 use Solo\Repository\Mapping;
 use Solo\Repository\Repository;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Tests\Fixtures\RecordsStatements;
 use Solo\Repository\Visibility;
 
-final class UpsertTest extends TestCase
+final class UpsertTest extends SqliteTestCase
 {
     use RecordsStatements;
 
     private const array KEY = ['owner_id' => 1, 'channel' => 'email'];
 
-    private Connection $connection;
-    private QueryLog $log;
     private Repository $settings;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        parent::setUp();
         $this->connection->executeStatement('CREATE TABLE settings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             owner_id INTEGER NOT NULL,
@@ -49,13 +39,47 @@ final class UpsertTest extends TestCase
             deleted_at DATETIME,
             UNIQUE (owner_id, channel)
         )');
-        $this->settings = new Repository($this->connection, $this->mapping());
+        $this->settings = new Repository($this->db, $this->mapping());
         $this->log->reset();
     }
 
-    protected function tearDown(): void
+    public function testBinaryInputsRejectStreamsBeforeBindingOrConsumingThem(): void
     {
-        $this->connection->close();
+        $this->db->execute('CREATE TABLE files (id INTEGER PRIMARY KEY, payload BLOB)');
+        $files = new Repository($this->db, new Mapping(
+            'files',
+            ['id' => Types::INTEGER, 'payload' => Types::BINARY],
+            static fn (array $row) => (object) $row,
+        ));
+        $files->upsert(['id' => 1], ['payload' => null]);
+        $files->upsert(['id' => 1], ['payload' => "\x00\xff"]);
+        self::assertSame("\x00\xff", $files->find(1)->payload);
+
+        $stream = fopen('php://memory', 'r+');
+        fwrite($stream, 'AB');
+        rewind($stream);
+        $this->log->reset();
+        try {
+            $operations = [
+                fn () => $files->upsert(['id' => 1], ['payload' => $stream]),
+                fn () => $files->where(['payload' => $stream])->findMany([1]),
+                fn () => $files->where(['payload IN' => [$stream]])->count(),
+                fn () => $this->db->fetchValue('SELECT ?', [$stream], [Types::BLOB]),
+                fn () => $this->db->execute('UPDATE files SET payload = :p', ['p' => $stream], ['p' => Types::BINARY]),
+            ];
+            foreach ($operations as $operation) {
+                try {
+                    $operation();
+                    self::fail('Expected a stream to be rejected.');
+                } catch (InvalidArgumentException $e) {
+                    self::assertStringContainsString('byte string', $e->getMessage());
+                }
+            }
+            self::assertSame([], $this->log->statements());
+            self::assertSame(0, ftell($stream));
+        } finally {
+            fclose($stream);
+        }
     }
 
     public function testInsertsTheRowOfANewKeyInOneStatement(): void
@@ -69,7 +93,7 @@ final class UpsertTest extends TestCase
             . ' VALUES (?, ?, ?, ?, ?) ON CONFLICT ("owner_id", "channel")'
             . ' DO UPDATE SET "enabled" = excluded."enabled"',
         ], $this->log->statements());
-        $row = $this->settings->read()->findOneBy(self::KEY);
+        $row = $this->settings->where(self::KEY)->first();
         self::assertSame(1, $row?->id);
         self::assertTrue($row->enabled);
         self::assertSame(5, $row->threshold);
@@ -89,12 +113,12 @@ final class UpsertTest extends TestCase
         );
         $this->settings->upsert(self::KEY, ['enabled' => true]);
 
-        $row = $this->settings->read()->find(1);
+        $row = $this->settings->find(1);
         self::assertTrue($row?->enabled);
         self::assertSame(9, $row->threshold);
         self::assertEquals($created, $row->created_at);
-        self::assertSame(2, $this->settings->read()->count());
-        self::assertSame(2, $this->settings->read()->findOneBy(['owner_id' => 2])?->id);
+        self::assertSame(2, $this->settings->count());
+        self::assertSame(2, $this->settings->where(['owner_id' => 2])->first()?->id);
     }
 
     public function testEmptyDataOnlyInsertsAMissingRow(): void
@@ -102,7 +126,7 @@ final class UpsertTest extends TestCase
         $this->settings->upsert(self::KEY, [], ['threshold' => 1]);
         $this->settings->upsert(self::KEY, [], ['threshold' => 2]);
 
-        $row = $this->settings->read()->findOneBy(self::KEY);
+        $row = $this->settings->where(self::KEY)->first();
         self::assertSame(1, $row?->threshold);
         self::assertFalse($row->enabled);
         self::assertStringEndsWith(' ON CONFLICT ("owner_id", "channel") DO NOTHING', $this->log->statements()[1]);
@@ -115,14 +139,14 @@ final class UpsertTest extends TestCase
 
         $this->settings->upsert(self::KEY, ['threshold' => 2]);
 
-        self::assertNull($this->settings->read()->find(1));
-        self::assertSame(2, $this->settings->read()->withVisibility(Visibility::Deleted)->find(1)?->threshold);
-        self::assertSame(1, $this->settings->read()->withVisibility(Visibility::All)->count());
+        self::assertNull($this->settings->find(1));
+        self::assertSame(2, $this->settings->withVisibility(Visibility::Deleted)->find(1)?->threshold);
+        self::assertSame(1, $this->settings->withVisibility(Visibility::All)->count());
     }
 
     public function testAnExplicitIdComesFromTheKeyOrTheInsertOnlyValues(): void
     {
-        $settings = new Repository($this->connection, $this->mapping(generatedId: false));
+        $settings = new Repository($this->db, $this->mapping(generatedId: false));
         try {
             $settings->upsert(self::KEY, ['enabled' => true]);
             self::fail('A new row of this mapping needs its ID.');
@@ -134,8 +158,8 @@ final class UpsertTest extends TestCase
         $settings->upsert(self::KEY, ['enabled' => true], ['id' => 70]);
         $settings->upsert(['id' => 70], ['threshold' => 3], self::KEY);
 
-        self::assertSame(3, $settings->read()->find(70)?->threshold);
-        self::assertSame(1, $settings->read()->count());
+        self::assertSame(3, $settings->find(70)?->threshold);
+        self::assertSame(1, $settings->count());
         self::assertStringEndsWith(
             ' ON CONFLICT ("id") DO UPDATE SET "threshold" = excluded."threshold"',
             $this->log->statements()[1],
@@ -148,7 +172,7 @@ final class UpsertTest extends TestCase
             'CREATE TABLE memberships (group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, '
             . 'role TEXT NOT NULL, PRIMARY KEY (group_id, user_id))',
         );
-        $memberships = new Repository($this->connection, new Mapping(
+        $memberships = new Repository($this->db, new Mapping(
             table: 'memberships',
             columns: ['group_id' => Types::INTEGER, 'user_id' => Types::INTEGER, 'role' => Types::STRING],
             primaryKey: null,
@@ -161,7 +185,7 @@ final class UpsertTest extends TestCase
 
         self::assertSame(
             [['user_id' => 2, 'role' => 'owner'], ['user_id' => 3, 'role' => 'member']],
-            $memberships->read()->rows(['user_id', 'role'], orderBy: ['user_id' => 'ASC']),
+            $memberships->rows(['user_id', 'role'], orderBy: ['user_id' => 'ASC']),
         );
     }
 
@@ -213,7 +237,7 @@ final class UpsertTest extends TestCase
     public function testMysqlBindsTheUpdatedValuesAndKeepsARowForEmptyData(): void
     {
         [$connection, $statements] = $this->recordingConnection(new MySQLPlatform());
-        $settings = new Repository($connection, $this->mapping());
+        $settings = new Repository(Database::fromDbal($connection), $this->mapping());
         $created = new DateTimeImmutable('2026-01-02 03:04:05');
 
         $settings->upsert(self::KEY, ['enabled' => true, 'threshold' => 5], ['created_at' => $created]);
@@ -239,7 +263,7 @@ final class UpsertTest extends TestCase
     public function testPostgresUpdatesFromTheProposedRow(): void
     {
         [$connection, $statements] = $this->recordingConnection(new PostgreSQLPlatform());
-        $settings = new Repository($connection, $this->mapping());
+        $settings = new Repository(Database::fromDbal($connection), $this->mapping());
 
         $settings->upsert(self::KEY, ['enabled' => true, 'threshold' => 5]);
         $settings->upsert(self::KEY, []);
@@ -264,7 +288,7 @@ final class UpsertTest extends TestCase
     public function testTheParameterBudgetCountsTheBoundUpdateValues(): void
     {
         [$connection, $statements] = $this->recordingConnection(new MySQLPlatform());
-        $settings = new Repository($connection, $this->mapping(), parameterLimit: 3);
+        $settings = new Repository(Database::fromDbal($connection, parameterLimit: 3), $this->mapping());
 
         $settings->upsert(self::KEY, [], ['enabled' => true]);
         try {
@@ -284,7 +308,7 @@ final class UpsertTest extends TestCase
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage('Upserts are supported only on PostgreSQL, MySQL and SQLite.');
         try {
-            (new Repository($connection, $this->mapping()))->upsert(self::KEY, ['enabled' => true]);
+            (new Repository(Database::fromDbal($connection), $this->mapping()))->upsert(self::KEY, ['enabled' => true]);
         } finally {
             self::assertCount(0, $statements);
         }

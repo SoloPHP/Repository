@@ -8,16 +8,13 @@ use DateTimeImmutable;
 use Doctrine\DBAL\Configuration;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\Result as DriverResult;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Result;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
-use Psr\Log\AbstractLogger;
 use RuntimeException;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
 use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
@@ -25,33 +22,13 @@ use Solo\Repository\ReadQuery;
 use Solo\Repository\RecordNotFoundException;
 use Solo\Repository\Repository;
 use Solo\Repository\Visibility;
-use Stringable;
 use WeakReference;
 
-final class ReadQueryTest extends TestCase
+final class ReadQueryTest extends SqliteTestCase
 {
-    private Connection $connection;
-    private AbstractLogger $logger;
-
     protected function setUp(): void
     {
-        $this->logger = new class extends AbstractLogger {
-            /** @var list<string> */
-            public array $queries = [];
-
-            public function log($level, string|Stringable $message, array $context = []): void
-            {
-                if (isset($context['sql'])) {
-                    $this->queries[] = $context['sql'];
-                }
-            }
-        };
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->logger)]);
-        $this->connection = DriverManager::getConnection(
-            ['driver' => 'pdo_sqlite', 'memory' => true],
-            $configuration,
-        );
+        parent::setUp();
         $this->connection->executeStatement(
             'CREATE TABLE items ('
             . 'id INTEGER PRIMARY KEY, name TEXT NOT NULL, enabled BOOLEAN NOT NULL, '
@@ -68,27 +45,22 @@ final class ReadQueryTest extends TestCase
                 'extra' => 'not mapped',
             ]);
         }
-        $this->logger->queries = [];
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
+        $this->log->reset();
     }
 
     public function testFindAndFindOneHaveOneLimitedSelectAndOnlyMappedColumns(): void
     {
         $query = $this->query($this->mapping());
         self::assertSame(0, $query->find('0')->id);
-        self::assertCount(1, $this->logger->queries);
-        self::assertStringContainsString('LIMIT 1', $this->logger->queries[0]);
-        self::assertStringNotContainsString('*', $this->logger->queries[0]);
-        self::assertStringNotContainsString('extra', $this->logger->queries[0]);
+        self::assertCount(1, $this->log->statements());
+        self::assertStringContainsString('LIMIT 1', $this->log->statements()[0]);
+        self::assertStringNotContainsString('*', $this->log->statements()[0]);
+        self::assertStringNotContainsString('extra', $this->log->statements()[0]);
 
-        $this->logger->queries = [];
-        self::assertSame(80, $query->findOneBy([], ['id' => 'DESC'])->id);
-        self::assertCount(1, $this->logger->queries);
-        self::assertStringContainsString('LIMIT 1', $this->logger->queries[0]);
+        $this->log->reset();
+        self::assertSame(80, $query->first(['id' => 'DESC'])->id);
+        self::assertCount(1, $this->log->statements());
+        self::assertStringContainsString('LIMIT 1', $this->log->statements()[0]);
         self::assertNull($query->find(999));
         self::assertNull($query->find(11));
     }
@@ -105,18 +77,19 @@ final class ReadQueryTest extends TestCase
         self::assertSame(11, $this->notFound($query, 11)->id);
     }
 
-    public function testFindOrFailAnswersAnIdNoRowCanHaveAsNotFoundWithoutSql(): void
+    public function testBothLookupsRejectMalformedIdsBeforeSql(): void
     {
         $query = $this->query($this->mapping());
-
-        foreach (['007', '3.0', ' 3', '', '99999999999999999999'] as $id) {
-            self::assertSame($id, $this->notFound($query, $id)->id);
+        foreach (['find', 'findOrFail'] as $method) {
+            foreach (['007', '3.0', ' 3', '', '99999999999999999999'] as $id) {
+                try {
+                    $query->{$method}($id);
+                    self::fail('Expected an invalid ID.');
+                } catch (InvalidArgumentException) {
+                    self::assertSame([], $this->log->statements());
+                }
+            }
         }
-        self::assertSame([], $this->logger->queries);
-
-        // find() is for IDs the application trusts: there such an ID is a mistake
-        $this->expectException(InvalidArgumentException::class);
-        $query->find('007');
     }
 
     public function testVisibilityBranchesRemainIndependentAndReusable(): void
@@ -140,7 +113,7 @@ final class ReadQueryTest extends TestCase
             throw new RuntimeException('Projection must not hydrate a model.');
         });
         $query = $this->query($mapping);
-        $rows = $query->rows(['id', 'enabled', 'price', 'created_at'], ['id' => 20]);
+        $rows = $query->where(['id' => 20])->rows(['id', 'enabled', 'price', 'created_at']);
 
         self::assertCount(1, $rows);
         self::assertSame(['id', 'enabled', 'price', 'created_at'], array_keys($rows[0]));
@@ -150,8 +123,8 @@ final class ReadQueryTest extends TestCase
         self::assertSame(12.5, (float) $rows[0]['price']);
         self::assertInstanceOf(DateTimeImmutable::class, $rows[0]['created_at']);
         self::assertSame('2026-01-02 03:04:05', $rows[0]['created_at']->format('Y-m-d H:i:s'));
-        self::assertCount(1, $this->logger->queries);
-        self::assertStringNotContainsString('"name"', $this->logger->queries[0]);
+        self::assertCount(1, $this->log->statements());
+        self::assertStringNotContainsString('"name"', $this->log->statements()[0]);
     }
 
     public function testQueryBuilderFiltersVisibleRowsForCustomSql(): void
@@ -160,24 +133,24 @@ final class ReadQueryTest extends TestCase
         foreach ([[0, 'a'], [3, 'a'], [3, 'b'], [11, 'a'], [20, 'c']] as [$item, $tag]) {
             $this->connection->insert('tags', ['item_id' => $item, 'tag' => $tag]);
         }
-        $this->logger->queries = [];
+        $this->log->reset();
         $query = $this->query($this->mapping(static function (): object {
             throw new RuntimeException('A query builder must not hydrate.');
         }));
 
-        $builder = $query->queryBuilder('i', ['id >=' => 0]);
+        $builder = $query->where(['id >=' => 0])->dbalQuery('i');
         $builder->select('i.id', 'COUNT(*) AS tags')
             ->innerJoin('i', 'tags', 't', 't.item_id = i.id AND t.tag <> ' . $builder->createNamedParameter('c'))
             ->groupBy('i.id')
             ->orderBy('i.id');
 
-        self::assertSame([], $this->logger->queries);
+        self::assertSame([], $this->log->statements());
         self::assertSame([['id' => 0, 'tags' => 1], ['id' => 3, 'tags' => 2]], $builder->fetchAllAssociative());
-        self::assertStringContainsString('FROM "items" i', $this->logger->queries[0]);
-        self::assertStringContainsString('"i"."deleted_at" IS NULL', $this->logger->queries[0]);
+        self::assertStringContainsString('FROM "items" i', $this->log->statements()[0]);
+        self::assertStringContainsString('"i"."deleted_at" IS NULL', $this->log->statements()[0]);
         self::assertSame(
             [11],
-            $query->withVisibility(Visibility::Deleted)->queryBuilder('i')->select('i.id')->fetchFirstColumn(),
+            $query->withVisibility(Visibility::Deleted)->dbalQuery('i')->select('i.id')->fetchFirstColumn(),
         );
     }
 
@@ -198,10 +171,10 @@ final class ReadQueryTest extends TestCase
         $query = $this->query($this->mapping());
         $criteria = Filter::any(['id' => 11], ['id' => 0]);
 
-        self::assertSame([0], array_column($query->rows(['id'], $criteria), 'id'));
-        self::assertSame(1, $query->count($criteria));
-        self::assertFalse($query->exists(['id IN' => []]));
-        self::assertSame([], $query->findBy(['id IN' => []]));
+        self::assertSame([0], array_column($query->where($criteria)->rows(['id']), 'id'));
+        self::assertSame(1, $query->where($criteria)->count());
+        self::assertFalse($query->where(['id IN' => []])->exists());
+        self::assertSame([], $query->where(['id IN' => []])->all());
     }
 
     public function testCountAndExistsDoNotHydrateOrRunExtraQueries(): void
@@ -211,78 +184,81 @@ final class ReadQueryTest extends TestCase
         });
         $query = $this->query($mapping);
 
-        self::assertTrue($query->exists(['enabled' => true]));
-        self::assertCount(1, $this->logger->queries);
-        self::assertStringContainsString('SELECT 1', $this->logger->queries[0]);
-        self::assertStringContainsString('LIMIT 1', $this->logger->queries[0]);
+        self::assertTrue($query->where(['enabled' => true])->exists());
+        self::assertCount(1, $this->log->statements());
+        self::assertStringContainsString('SELECT 1', $this->log->statements()[0]);
+        self::assertStringContainsString('LIMIT 1', $this->log->statements()[0]);
 
-        $this->logger->queries = [];
-        self::assertSame(4, $query->count(['enabled' => true]));
-        self::assertCount(1, $this->logger->queries);
-        self::assertStringContainsString('COUNT(*)', $this->logger->queries[0]);
-        self::assertStringNotContainsString('LIMIT', $this->logger->queries[0]);
+        $this->log->reset();
+        self::assertSame(4, $query->where(['enabled' => true])->count());
+        self::assertCount(1, $this->log->statements());
+        self::assertStringContainsString('COUNT(*)', $this->log->statements()[0]);
+        self::assertStringNotContainsString('LIMIT', $this->log->statements()[0]);
     }
 
     public function testOrderAndPaginationHaveStableExplicitSemantics(): void
     {
         $query = $this->query($this->mapping());
 
-        self::assertSame([20, 3], array_column($query->findBy([], ['id' => 'desc'], 2, 1), 'id'));
-        self::assertCount(1, $this->logger->queries);
-        self::assertStringContainsString('LIMIT 2 OFFSET 1', $this->logger->queries[0]);
+        self::assertSame([20, 3], array_column($query->all(['id' => 'desc'], 2, 1), 'id'));
+        self::assertCount(1, $this->log->statements());
+        self::assertStringContainsString('LIMIT 2 OFFSET 1', $this->log->statements()[0]);
     }
 
     public function testZeroLimitReturnsWithoutSql(): void
     {
         $query = $this->query($this->mapping());
 
-        self::assertSame([], $query->findBy(['enabled' => true], ['id' => 'ASC'], 0));
+        self::assertSame([], $query->where(['enabled' => true])->all(['id' => 'ASC'], 0));
         self::assertSame([], $query->rows(['id'], limit: 0));
-        self::assertSame([], $this->logger->queries);
+        self::assertSame([], $this->log->statements());
     }
 
     #[DataProvider('invalidRequests')]
-    public function testInvalidReadOptionsFailBeforeSql(string $method, array $arguments): void
+    public function testInvalidReadOptionsFailBeforeSql(string $method, array $arguments, array $criteria = []): void
     {
         $query = $this->query($this->mapping());
         try {
-            $query->{$method}(...$arguments);
+            $query->where($criteria)->{$method}(...$arguments);
             self::fail('Expected invalid read options to be rejected.');
         } catch (InvalidArgumentException) {
-            self::assertSame([], $this->logger->queries);
+            self::assertSame([], $this->log->statements());
         }
     }
 
     public static function invalidRequests(): array
     {
         return [
+            'discarded count filter' => ['count', [['id' => 1]]],
+            'discarded existence filter' => ['exists', [['id' => 1]]],
+            'discarded aggregate filter' => ['max', ['id', ['id' => 1]]],
             'empty projection' => ['rows', [[]]],
             'unknown projection' => ['rows', [['extra']]],
             'invalid projection' => ['rows', [[42]]],
             'associative projection' => ['rows', [['alias' => 'id']]],
-            'unknown sort column' => ['findBy', [[], ['extra' => 'ASC']]],
-            'invalid sort direction' => ['findBy', [[], ['id' => 'ASC; DROP TABLE items']]],
-            'invalid sort type' => ['findBy', [[], ['id' => 1]]],
-            'negative limit' => ['findBy', [[], [], -1]],
-            'negative offset' => ['findBy', [[], [], null, -1]],
-            'unknown criteria with zero limit' => ['findBy', [['extra' => 1], [], 0]],
-            'unknown sort with zero limit' => ['findBy', [[], ['extra' => 'ASC'], 0]],
+            'unknown sort column' => ['all', [['extra' => 'ASC']]],
+            'invalid sort direction' => ['all', [['id' => 'ASC; DROP TABLE items']]],
+            'invalid sort type' => ['all', [['id' => 1]]],
+            'negative limit' => ['all', [[], -1]],
+            'negative offset' => ['all', [[], null, -1]],
+            'unknown criteria with zero limit' => ['all', [[], 0], ['extra' => 1]],
+            'unknown sort with zero limit' => ['all', [['extra' => 'ASC'], 0]],
             'unknown page order' => ['page', [new PageRequest(1, 10, ['extra' => 'ASC'])]],
-            'unknown page criteria' => ['page', [new PageRequest(1, 10), ['extra' => 1]]],
-            'invalid page criteria value' => ['page', [new PageRequest(1, 10), ['id' => '1abc']]],
-            'unknown projection with zero limit' => ['rows', [['extra'], [], [], 0]],
+            'unknown page criteria' => ['page', [new PageRequest(1, 10)], ['extra' => 1]],
+            'invalid page criteria value' => ['page', [new PageRequest(1, 10)], ['id' => '1abc']],
+            'unknown projection with zero limit' => ['rows', [['extra'], [], 0]],
             'invalid ID' => ['find', ['not-an-integer']],
-            'invalid batch size' => ['iterateById', [[], 0]],
-            'negative batch size' => ['iterateById', [[], -1]],
-            'unknown keyset filter' => ['iterateById', [['extra' => 1], 2]],
-            'keyset parameter reserve' => ['iterateById', [['id IN' => range(1, 900)], 2]],
-            'empty query alias' => ['queryBuilder', ['']],
-            'uppercase query alias' => ['queryBuilder', ['I']],
-            'quoted query alias' => ['queryBuilder', ['"i"']],
-            'qualified query alias' => ['queryBuilder', ['main.i']],
-            'query alias with a leading digit' => ['queryBuilder', ['1i']],
-            'unknown query builder criteria' => ['queryBuilder', ['i', ['extra' => 1]]],
-            'invalid query builder value' => ['queryBuilder', ['i', ['id' => '1abc']]],
+            'invalid batch size' => ['iterateById', [0]],
+            'negative batch size' => ['iterateById', [-1]],
+            'unknown keyset filter' => ['iterateById', [2], ['extra' => 1]],
+            'keyset parameter reserve' => ['iterateById', [2], ['id IN' => range(1, 900)]],
+            'empty query alias' => ['dbalQuery', ['']],
+            'uppercase query alias' => ['dbalQuery', ['I']],
+            'quoted query alias' => ['dbalQuery', ['"i"']],
+            'qualified query alias' => ['dbalQuery', ['main.i']],
+            'query alias with a leading digit' => ['dbalQuery', ['1i']],
+            'unknown query builder criteria' => ['dbalQuery', ['i'], ['extra' => 1]],
+            'invalid query builder value' => ['dbalQuery', ['i'], ['id' => '1abc']],
         ];
     }
 
@@ -309,8 +285,8 @@ final class ReadQueryTest extends TestCase
             }
         });
         $query = $this->query($mapping);
-        $iterable = $query->iterateById(Filter::any(['enabled' => true], ['id' => 20]), 2);
-        self::assertSame([], $this->logger->queries);
+        $iterable = $query->where(Filter::any(['enabled' => true], ['id' => 20]))->iterateById(2);
+        self::assertSame([], $this->log->statements());
 
         $names = [];
         foreach ($iterable as $item) {
@@ -318,13 +294,30 @@ final class ReadQueryTest extends TestCase
         }
 
         self::assertSame(['item--7', 'item-0', 'item-3', 'item-20', 'item-80'], $names);
-        self::assertCount(3, $this->logger->queries);
-        foreach ($this->logger->queries as $sql) {
+        self::assertCount(3, $this->log->statements());
+        foreach ($this->log->statements() as $sql) {
             self::assertStringContainsString('ORDER BY "br_base"."id" ASC LIMIT 2', $sql);
             self::assertStringNotContainsString('OFFSET', $sql);
             self::assertStringNotContainsString('COUNT(', $sql);
         }
-        self::assertStringContainsString('"id" >', $this->logger->queries[1]);
+        self::assertStringContainsString('"id" >', $this->log->statements()[1]);
+    }
+
+    public function testIteratorsOfOneReadKeepIndependentCursors(): void
+    {
+        $query = $this->query($this->mapping())->where(Filter::any(['id <' => 1], ['id >' => 2]));
+        $first = $query->iterateById(batchSize: 1);
+        $second = $query->where(['id >=' => 0])->iterateById(batchSize: 1);
+
+        self::assertSame(-7, $first->current()->id);
+        self::assertSame(0, $second->current()->id);
+        $first->next();
+        $second->next();
+        self::assertSame(0, $first->current()->id);
+        self::assertSame(3, $second->current()->id);
+        $first->next();
+        self::assertSame(3, $first->current()->id);
+        self::assertSame([-7, 0, 3, 20, 80], $query->pluck('id', orderBy: ['id' => 'ASC']));
     }
 
     public function testKeysetHonorsVisibilityAndExactBatchBoundary(): void
@@ -333,7 +326,7 @@ final class ReadQueryTest extends TestCase
         $items = iterator_to_array($query->withVisibility(Visibility::All)->iterateById(batchSize: 2), false);
 
         self::assertSame([-7, 0, 3, 11, 20, 80], array_column($items, 'id'));
-        self::assertCount(4, $this->logger->queries);
+        self::assertCount(4, $this->log->statements());
     }
 
     public function testKeysetStopsAfterFirstBatchWhenConsumerStops(): void
@@ -344,7 +337,7 @@ final class ReadQueryTest extends TestCase
             break;
         }
 
-        self::assertCount(1, $this->logger->queries);
+        self::assertCount(1, $this->log->statements());
         self::assertSame(5, $query->count());
     }
 
@@ -411,8 +404,8 @@ final class ReadQueryTest extends TestCase
 
         $query = $this->query($mapping, $connection);
         $item = match ($read) {
-            'findBy' => $query->findBy()[0],
-            'findOneBy' => $query->findOneBy(['id' => 1]),
+            'all' => $query->all()[0],
+            'first' => $query->where(['id' => 1])->first(),
             'iterateById' => iterator_to_array($query->iterateById(batchSize: 2), false)[0],
         };
 
@@ -421,8 +414,8 @@ final class ReadQueryTest extends TestCase
 
     public static function modelReads(): iterable
     {
-        yield 'findBy' => ['findBy'];
-        yield 'findOneBy' => ['findOneBy'];
+        yield 'all' => ['all'];
+        yield 'first' => ['first'];
         yield 'iterateById' => ['iterateById'];
     }
 
@@ -435,7 +428,7 @@ final class ReadQueryTest extends TestCase
 
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('Fetch failed.');
-        $query->findBy();
+        $query->all();
     }
 
     private function mapping(?\Closure $hydrate = null, bool $softDelete = true): Mapping
@@ -468,7 +461,7 @@ final class ReadQueryTest extends TestCase
 
     private function query(Mapping $mapping, ?Connection $connection = null): ReadQuery
     {
-        return (new Repository($connection ?? $this->connection, $mapping, parameterLimit: 900))->read();
+        return (new Repository(Database::fromDbal($connection ?? $this->connection, parameterLimit: 900), $mapping));
     }
 
     private function resultConnection(DriverResult $driverResult): Connection

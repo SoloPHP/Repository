@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Solo\Repository\Internal;
 
 use InvalidArgumentException;
-use Solo\Repository\Filter;
 use Solo\Repository\Load;
 
 /** @internal */
@@ -50,11 +49,10 @@ final readonly class LoadPlan
             if ($segments !== []) {
                 $children[$segment][] = [$segments, $load];
             } elseif ($load !== null) {
-                $local = new Load($segment, $load->criteria, $load->orderBy, $load->visibility);
-                if (isset($explicit[$segment]) && !self::sameSettings($explicit[$segment], $local)) {
-                    throw new InvalidArgumentException('Conflicting explicit settings for load path ' . $load->name);
+                if (isset($explicit[$segment])) {
+                    throw new InvalidArgumentException('Duplicate Load for path ' . $load->name);
                 }
-                $explicit[$segment] = $local;
+                $explicit[$segment] = new Load($segment, $load->criteria, $load->orderBy, $load->visibility);
             }
         }
 
@@ -64,36 +62,5 @@ final readonly class LoadPlan
         }
 
         return new self($nodes);
-    }
-
-    private static function sameSettings(Load $left, Load $right): bool
-    {
-        return $left->visibility === $right->visibility
-            && $left->orderBy === $right->orderBy
-            && self::sameCriteria($left->criteria, $right->criteria);
-    }
-
-    private static function sameCriteria(mixed $left, mixed $right): bool
-    {
-        if ($left instanceof Filter && $right instanceof Filter) {
-            return $left->operator === $right->operator
-                && $left->relation === $right->relation
-                && $left->visibility === $right->visibility
-                && self::sameCriteria($left->parts, $right->parts);
-        }
-        if (is_array($left) && is_array($right)) {
-            if (count($left) !== count($right)) {
-                return false;
-            }
-            foreach ($left as $key => $value) {
-                if (!array_key_exists($key, $right) || !self::sameCriteria($value, $right[$key])) {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        return $left === $right;
     }
 }

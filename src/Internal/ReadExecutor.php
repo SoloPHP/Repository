@@ -4,75 +4,55 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Internal;
 
-use Closure;
 use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\DBAL\Result;
 use Generator;
 use InvalidArgumentException;
 use Solo\Repository\Filter;
 use Solo\Repository\Mapping;
-use Solo\Repository\Relations\BelongsToMany;
-use Solo\Repository\Relations\Relation;
 use Solo\Repository\Visibility;
 
 /**
- * Builds fresh read statements shared by root reads and batched relation loads.
+ * Executes reads for one mapping. Each terminal operation owns its statement and batches.
  *
  * @internal
  * @template T of object
  */
 final readonly class ReadExecutor
 {
-    private const string ALIAS = 'br_base';
+    public const string ALIAS = 'br_base';
 
-    private ?Locale $locale;
-
-    /** @var RowMapper<T> */
-    private RowMapper $mapper;
+    public Sql $sql;
+    /** @var Mapping<T> */
+    public Mapping $mapping;
+    public ?Locale $locale;
+    public LoadPlan $loads;
 
     /**
-     * @param Mapping<T> $mapping
-     * @param bool $locked Whether the statements run as locking reads of this table's rows.
-     * @param LoadPlan|null $loads The relations loaded with the rows; an order path through one sees its rows.
+     * @param RowMapper<T> $mapper
+     * @param list<array<string, mixed>|Filter> $conditions
      */
     public function __construct(
-        private Database $db,
-        private Mapping $mapping,
-        private Visibility $visibility = Visibility::Active,
+        public RowMapper $mapper,
+        public Visibility $visibility = Visibility::Active,
         ?Locale $locale = null,
-        private bool $locked = false,
-        private ?LoadPlan $loads = null,
+        public bool $locked = false,
+        ?LoadPlan $loads = null,
+        public array $conditions = [],
     ) {
-        SoftDelete::assertSupported($mapping, $visibility);
-        $this->locale = Locale::effective($locale, $mapping);
-        $this->mapper = new RowMapper($mapping, $db);
-    }
-
-    /** @return Mapping<T> */
-    public function mapping(): Mapping
-    {
-        return $this->mapping;
-    }
-
-    /** @return RowMapper<T> */
-    public function mapper(): RowMapper
-    {
-        return $this->mapper;
-    }
-
-    public function locale(): ?Locale
-    {
-        return $this->locale;
+        $this->sql = $mapper->sql;
+        $this->mapping = $mapper->mapping;
+        SoftDelete::assertSupported($this->mapping, $visibility);
+        $this->locale = Locale::effective($locale, $this->mapping);
+        $this->loads = $loads ?? LoadPlan::from([]);
     }
 
     /**
      * @param array<array-key, mixed> $columns
-     * @param array<string, mixed>|Filter $criteria
      * @param array<array-key, mixed> $orderBy
      */
-    public function select(
+    private function select(
         array $columns,
-        array|Filter $criteria = [],
         array $orderBy = [],
         ?int $limit = null,
         int $offset = 0,
@@ -84,7 +64,7 @@ final readonly class ReadExecutor
             throw new InvalidArgumentException('Limit and offset must not be negative.');
         }
 
-        [$query, $fields] = $this->createQuery();
+        $fields = $this->fields();
         $projection = [];
         foreach ($columns as $column) {
             if (!is_string($column)) {
@@ -92,334 +72,217 @@ final readonly class ReadExecutor
             }
             $projection[] = $fields->projection($column);
         }
-        $query->select(...$projection);
+        $query = $fields->query->select(...$projection);
         foreach (OrderBy::normalize($orderBy) as $field => $direction) {
             $query->addOrderBy($fields->orderExpression($field), $direction);
         }
 
-        $this->applyCriteria($query, $fields, $criteria);
-
-        return $query->setMaxResults($limit)->setFirstResult($offset);
+        return $this->applyCriteria($fields)->setMaxResults($limit)->setFirstResult($offset);
     }
 
     /**
      * Every read field, as model reads and relation loads select them.
      *
-     * @param array<string, mixed>|Filter $criteria
      * @param array<array-key, mixed> $orderBy
      */
     public function selectAll(
-        array|Filter $criteria = [],
         array $orderBy = [],
         ?int $limit = null,
         int $offset = 0,
     ): QueryBuilder {
-        return $this->select(array_keys($this->mapping->readColumns()), $criteria, $orderBy, $limit, $offset);
+        return $this->select(array_keys($this->mapping->readColumns()), $orderBy, $limit, $offset);
     }
 
     /**
      * The visible rows that match the criteria, under the caller's alias, with nothing selected.
-     *
-     * @param array<string, mixed>|Filter $criteria
      */
-    public function filtered(string $alias, array|Filter $criteria): QueryBuilder
+    public function filtered(string $alias): QueryBuilder
     {
-        [$query, $fields] = $this->createQuery($alias);
-        $this->applyCriteria($query, $fields, $criteria);
-
-        return $query;
+        return $this->applyCriteria($this->fields($alias));
     }
 
     /**
      * One value selected over the visible rows that match the criteria.
      *
-     * @param Closure(FieldResolver): string $select
-     * @param array<string, mixed>|Filter $criteria
+     * @param '1'|'COUNT(*)'|'SUM'|'MIN'|'MAX'|'AVG' $select
      */
-    public function scalar(Closure $select, array|Filter $criteria, ?int $limit = null): mixed
-    {
-        [$query, $fields] = $this->createQuery();
-        $query->select($select($fields));
-        $this->applyCriteria($query, $fields, $criteria);
-        $result = $this->execute($query->setMaxResults($limit));
-        try {
-            return $result->fetchOne();
-        } finally {
-            $result->free();
-        }
-    }
+    public function scalar(
+        string $select,
+        ?string $field = null,
+        ?int $limit = null,
+    ): mixed {
+        $fields = $this->fields();
+        $fields->query->select($field === null ? $select : $select . '(' . $fields->expression($field) . ')');
 
-    /**
-     * Targets whose key column holds one of the integer keys; the loader matches them in PHP.
-     *
-     * @param QueryBuilder $prepared A selectAll() read of this target; it is cloned, not changed.
-     * @param non-empty-list<int|string> $keys
-     */
-    public function selectWhereIn(QueryBuilder $prepared, string $column, array $keys): QueryBuilder
-    {
-        $query = clone $prepared;
-
-        return $query->andWhere($this->db->inList(
-            $query,
-            $this->db->qualified(self::ALIAS, $column),
-            $this->mapping->columnType($column),
-            $keys,
-        ));
-    }
-
-    /**
-     * Joins owners so that string keys match under the database collation; every row also selects
-     * the canonical key of its owner. See joinedRecords().
-     *
-     * @param QueryBuilder $prepared A selectAll() read of this target; it is cloned, not changed.
-     * @param ReadExecutor<object> $owner
-     * @param non-empty-list<int|string> $ownerIds
-     */
-    public function selectJoined(
-        QueryBuilder $prepared,
-        Relation $relation,
-        ReadExecutor $owner,
-        array $ownerIds,
-    ): QueryBuilder {
-        $query = clone $prepared;
-        $ownerMapping = $owner->mapping();
-        $ownerPrimaryKey = $ownerMapping->requirePrimaryKey('Matching relation owners in SQL');
-        $ownerKey = $this->db->qualified('br_owner', $ownerPrimaryKey);
-        $query->innerJoin(
+        return $this->sql->fetch(
+            $this->applyCriteria($fields)->setMaxResults($limit),
+            static fn (Result $result) => $result->fetchOne(),
+            $this->locked,
             self::ALIAS,
-            $this->db->quote($ownerMapping->table),
-            'br_owner',
-            $relation->joinCondition($this->db, 'br_owner', $ownerMapping, self::ALIAS, $this->mapping),
-        )
-            ->addSelect($ownerKey . ' AS ' . $this->db->quote($this->ownerColumn()))
-            ->andWhere($this->db->inList(
-                $query,
-                $ownerKey,
-                $ownerMapping->columnType($ownerPrimaryKey),
-                $ownerIds,
-            ));
-
-        return $query;
+        );
     }
 
     /**
-     * Owner and target keys of the pivot rows of these owners, canonical through both tables.
-     *
-     * @param BelongsToMany<object, object> $via
-     * @param ReadExecutor<object> $owner
-     * @param non-empty-list<int|string> $ownerIds
-     * @return list<array{string, string}>
+     * @param array<array-key, mixed> $columns
+     * @param array<string, string> $orderBy
+     * @return list<array<string, mixed>>
      */
-    public function linkedKeys(BelongsToMany $via, ReadExecutor $owner, array $ownerIds): array
+    public function rows(array $columns, array $orderBy, ?int $limit, int $offset): array
     {
-        $ownerMapping = $owner->mapping();
-        $ownerPrimaryKey = $via->ownerKey($ownerMapping);
-        $ownerKey = $this->db->qualified('br_owner_table', $ownerPrimaryKey);
-        $targetKey = $this->db->qualified('br_target_table', $via->targetKey($this->mapping));
-        $query = $this->db->connection->createQueryBuilder()
-            ->select(
-                $ownerKey . ' AS ' . $this->db->quote('br_owner'),
-                $targetKey . ' AS ' . $this->db->quote('br_related'),
-            )
-            ->from($this->db->quote($via->pivotTable), 'br_pivot')
-            ->innerJoin(
-                'br_pivot',
-                $this->db->quote($ownerMapping->table),
-                'br_owner_table',
-                $ownerKey . ' = ' . $this->db->qualified('br_pivot', $via->foreignPivotKey),
-            )
-            ->innerJoin(
-                'br_pivot',
-                $this->db->quote($this->mapping->table),
-                'br_target_table',
-                $targetKey . ' = ' . $this->db->qualified('br_pivot', $via->relatedPivotKey),
-            );
-        $query->where($this->db->inList(
-            $query,
-            $ownerKey,
-            $ownerMapping->columnType($ownerPrimaryKey),
-            $ownerIds,
-        ));
+        $query = $this->select($columns, $orderBy, $limit, $offset);
 
-        $keys = [];
-        foreach ($this->fetchRows($query) as $row) {
-            $keys[] = [
-                RowMapper::key($owner->mapper()->rowId($row['br_owner'])),
-                RowMapper::key($this->mapper->rowId($row['br_related'])),
-            ];
-        }
-
-        return $keys;
+        return iterator_to_array($this->convertedRows($query), false);
     }
 
     /**
-     * Keeps each owner's entire collection in one ordered SQL result, even with large fan-out.
-     *
-     * @param QueryBuilder $prepared A selectAll() read of this target; it is cloned, not changed.
-     * @param BelongsToMany<object, object> $via
-     * @param ReadExecutor<object> $owner
-     * @param non-empty-list<int|string> $ownerIds
-     */
-    public function selectLinked(
-        QueryBuilder $prepared,
-        BelongsToMany $via,
-        ReadExecutor $owner,
-        array $ownerIds,
-    ): QueryBuilder {
-        $query = clone $prepared;
-        $ownerMapping = $owner->mapping();
-        $ownerPrimaryKey = $via->ownerKey($ownerMapping);
-        $ownerKey = $this->db->qualified('br_link_owner', $ownerPrimaryKey);
-        $query->andWhere('EXISTS (SELECT 1 FROM ' . $this->db->quote($via->pivotTable)
-            . ' ' . $this->db->quote('br_link')
-            . ' INNER JOIN ' . $this->db->quote($ownerMapping->table) . ' ' . $this->db->quote('br_link_owner')
-            . ' ON ' . $ownerKey . ' = ' . $this->db->qualified('br_link', $via->foreignPivotKey)
-            . ' WHERE ' . $this->db->qualified(self::ALIAS, $via->targetKey($this->mapping))
-            . ' = ' . $this->db->qualified('br_link', $via->relatedPivotKey)
-            . ' AND ' . $this->db->inList(
-                $query,
-                $ownerKey,
-                $ownerMapping->columnType($ownerPrimaryKey),
-                $ownerIds,
-            ) . ')');
-
-        return $query;
-    }
-
-    /** @return list<array<string, mixed>> */
-    public function fetchRows(QueryBuilder $query): array
-    {
-        $result = $this->execute($query);
-        try {
-            return $result->fetchAllAssociative();
-        } finally {
-            $result->free();
-        }
-    }
-
-    /** @return list<array<string, mixed>> */
-    public function convertedRows(QueryBuilder $query): array
-    {
-        $rows = [];
-        foreach ($this->releasedRows($query) as $row) {
-            $rows[] = $this->mapper->convert($row);
-        }
-
-        return $rows;
-    }
-
-    /**
-     * Converted rows and their models, as relation loading needs them.
-     *
-     * @return list<Record<T>>
-     */
-    public function records(QueryBuilder $query): array
-    {
-        $records = [];
-        foreach ($this->releasedRows($query) as $row) {
-            $row = $this->mapper->convert($row);
-            $records[] = new Record($row, $this->mapper->hydrate($row));
-        }
-
-        return $records;
-    }
-
-    /**
-     * Models of a read without relation loads.
-     *
+     * @param array<string, string> $orderBy
      * @return list<T>
      */
-    public function entities(QueryBuilder $query): array
+    public function entities(array $orderBy, ?int $limit, int $offset): array
     {
+        $query = $this->selectAll($orderBy, $limit, $offset);
+        if ($this->loads->nodes !== []) {
+            $loader = new RelationLoader($this);
+            $records = $this->records($query);
+            $loader->load($records);
+
+            return array_map(static fn (Record $record): object => $record->entity, $records);
+        }
+
         $entities = [];
-        foreach ($this->releasedRows($query) as $row) {
-            $entities[] = $this->mapper->hydrate($this->mapper->convert($row));
+        foreach ($this->convertedRows($query) as $row) {
+            $entities[] = $this->mapper->hydrate($row);
         }
 
         return $entities;
     }
 
     /**
-     * Hydrates each distinct row of a selectJoined() result once and pairs it with every owner.
-     *
-     * @param ReadExecutor<object> $owner
-     * @return array{list<Record<T>>, list<array{string, Record<T>}>} records and [owner key, record] pairs
+     * @param list<int|string> $ids
+     * @return array<T>
      */
-    public function joinedRecords(QueryBuilder $query, ReadExecutor $owner): array
+    public function findMany(PrimaryKey $primary, array $ids): array
     {
-        $ownerColumn = $this->ownerColumn();
-        $primaryKey = $this->mapping->primaryKey;
-        $records = [];
-        $pairs = [];
-        foreach ($this->releasedRows($query) as $index => $row) {
-            $ownerKey = RowMapper::key($owner->mapper()->rowId($row[$ownerColumn]));
-            // A target without a primary key is a HasOne or HasMany row, which joins one owner only.
-            $key = $primaryKey === null ? $index : RowMapper::key($this->mapper->rowId($row[$primaryKey]));
-            if (!isset($records[$key])) {
-                unset($row[$ownerColumn]);
-                $row = $this->mapper->convert($row);
-                $records[$key] = new Record($row, $this->mapper->hydrate($row));
+        $key = $primary->column;
+        $ids = $primary->ordered($ids);
+        $loader = new RelationLoader($this);
+        if ($ids === []) {
+            // Validate the scope without binding translations needed only for the result.
+            if ($this->conditions !== []) {
+                $this->select([$key]);
             }
-            $pairs[] = [$ownerKey, $records[$key]];
+
+            return [];
         }
 
-        return [array_values($records), $pairs];
+        $base = $this->selectAll([$key => 'ASC']);
+        $size = $this->sql->keyBatchSize(Sql::boundCount($base));
+        $base->andWhere($this->sql->qualified(self::ALIAS, $key) . ' IN (:br_keys)');
+        $type = $primary->type;
+        $records = [];
+        foreach (array_chunk($ids, $size) as $chunk) {
+            $this->sql->bindKeys($base, $type, $chunk);
+            foreach ($this->convertedRows($base) as $row) {
+                // Database collation can match the same row in different batches.
+                $id = $primary->fromDatabase($row[$key]);
+                $records[$id] ??= new Record($row, $this->mapper->hydrate($row));
+            }
+        }
+        $loader->load(array_values($records));
+
+        return array_map(static fn (Record $record): object => $record->entity, $records);
     }
 
     /**
-     * The fetched rows one at a time. The whole result is fetched and freed before the first row,
-     * and each row is released once the caller moves on, so raw rows do not pile up next to
-     * what is built from them.
+     * Validate the whole read now, including space for the continuation parameter.
      *
-     * @return Generator<int, array<string, mixed>>
+     * @return Generator<int, T>
      */
-    private function releasedRows(QueryBuilder $query): Generator
+    public function iterateById(int $batchSize): Generator
     {
-        $rows = $this->fetchRows($query);
-        for ($index = 0, $count = count($rows); $index < $count; ++$index) {
-            $row = $rows[$index];
-            unset($rows[$index]);
-            yield $row;
+        if ($batchSize < 1) {
+            throw new InvalidArgumentException('Batch size must be greater than zero.');
+        }
+        $this->mapping->requireHydrator('Reading entities');
+        $key = $this->mapping->primaryKey;
+        if ($key === null || $this->mapper->key()->family !== KeyType::Integer) {
+            throw new InvalidArgumentException('Keyset iteration requires an integer primary key.');
+        }
+
+        $query = $this->selectAll([$key => 'ASC'], $batchSize);
+        $this->sql->assertParameters(Sql::boundCount($query) + 1);
+
+        return $this->iterate($query, $key, $batchSize, new RelationLoader($this));
+    }
+
+    /** @return Generator<int, T> */
+    private function iterate(QueryBuilder $query, string $key, int $batchSize, RelationLoader $loader): Generator
+    {
+        $first = true;
+        while ($records = $this->records($query)) {
+            $size = count($records);
+            $lastId = $this->mapper->key()->fromDatabase($records[$size - 1]->row[$key]);
+            $loader->load($records);
+            foreach ($records as $record) {
+                yield $record->entity;
+            }
+            unset($records, $record);
+
+            if ($size < $batchSize) {
+                return;
+            }
+
+            // This builder belongs to the iterator. Only the cursor changes between pages.
+            if ($first) {
+                $query->andWhere($this->sql->qualified(self::ALIAS, $key) . ' > :br_cursor');
+                $first = false;
+            }
+            $query->setParameter('br_cursor', $lastId, $this->mapping->columnType($key));
         }
     }
 
-    /** Runs a read statement; a locking read locks the rows of this table that it reads. */
-    private function execute(QueryBuilder $query): Result
+    /** @return list<Record<T>> */
+    public function records(QueryBuilder $query): array
     {
-        return $this->locked ? $this->db->executeLocked($query, self::ALIAS) : $query->executeQuery();
-    }
-
-    /** The owner key column of a joined result, named apart from every mapped field. */
-    private function ownerColumn(): string
-    {
-        $column = 'br_owner_id';
-        $fields = $this->mapping->readColumns();
-        while (array_key_exists($column, $fields)) {
-            $column .= '_';
+        $records = [];
+        foreach ($this->convertedRows($query) as $row) {
+            $records[] = new Record($row, $this->mapper->hydrate($row));
         }
 
-        return $column;
+        return $records;
     }
 
-    /** @return array{QueryBuilder, FieldResolver} */
-    private function createQuery(string $alias = self::ALIAS): array
+    /** @return Generator<int, array<string, mixed>> */
+    private function convertedRows(QueryBuilder $query): Generator
     {
-        $query = $this->db->connection->createQueryBuilder();
-        $fields = new FieldResolver($this->db, $this->mapping, $query, $alias, $this->locale, loads: $this->loads);
-        $query->from($this->db->quote($this->mapping->table), $alias);
-
-        return [$query, $fields];
+        foreach ($this->sql->rows($query, $this->locked, self::ALIAS) as $row) {
+            yield $this->mapper->convert($row);
+        }
     }
 
-    /** @param array<string, mixed>|Filter $criteria */
-    private function applyCriteria(QueryBuilder $query, FieldResolver $fields, array|Filter $criteria): void
+    /** Reads that end before their SQL still require a transaction when locked. */
+    public function assertLockTransaction(): void
     {
-        $predicate = (new PredicateCompiler($this->db, $this->mapping, $query, $fields))->compile($criteria);
+        if ($this->locked) {
+            $this->sql->assertTransaction();
+        }
+    }
+
+    private function fields(string $alias = self::ALIAS): FieldResolver
+    {
+        $query = $this->sql->builder()->from($this->sql->quote($this->mapping->table), $alias);
+
+        return new FieldResolver($this->sql, $this->mapping, $query, $alias, $this->locale);
+    }
+
+    private function applyCriteria(FieldResolver $fields): QueryBuilder
+    {
+        $query = $fields->query;
+        $criteria = Filter::all(...$this->conditions);
+        $predicate = (new PredicateCompiler($this->sql, $this->mapping, $query, $fields))->compile($criteria);
         $query->where(is_bool($predicate) ? ($predicate ? '1 = 1' : '1 = 0') : $predicate);
 
         $visibility = SoftDelete::condition($this->mapping, $this->visibility, $fields->expression(...));
-        if ($visibility !== null) {
-            $query->andWhere($visibility);
-        }
+        return $visibility === null ? $query : $query->andWhere($visibility);
     }
 }

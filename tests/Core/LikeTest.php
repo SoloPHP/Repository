@@ -5,36 +5,24 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use Closure;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 use Solo\Repository\Filter;
 use Solo\Repository\Like;
 use Solo\Repository\Mapping;
 use Solo\Repository\Relations\HasMany;
 use Solo\Repository\Repository;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Translations;
 use Stringable;
 
-final class LikeTest extends TestCase
+final class LikeTest extends SqliteTestCase
 {
-    private Connection $connection;
-    private QueryLog $log;
     private Repository $items;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $this->connection = DriverManager::getConnection(
-            ['driver' => 'pdo_sqlite', 'memory' => true],
-            (new Configuration())->setMiddlewares([new Middleware($this->log)]),
-        );
+        parent::setUp();
         $this->connection->executeStatement('CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL)');
         $this->connection->executeStatement(
             'CREATE TABLE item_translations (item_id INTEGER NOT NULL, locale TEXT NOT NULL, title TEXT, '
@@ -69,19 +57,14 @@ final class LikeTest extends TestCase
             ['id' => Types::INTEGER, 'item_id' => Types::INTEGER, 'label' => Types::STRING],
             static fn (array $row): object => (object) $row,
         );
-        $this->items = new Repository($this->connection, new Mapping(
+        $this->items = new Repository($this->db, new Mapping(
             table: 'items',
             columns: ['id' => Types::INTEGER, 'code' => Types::STRING],
             hydrate: static fn (array $row): object => (object) $row,
-            translations: new Translations('item_translations', 'item_id', ['title' => Types::STRING]),
+            translations: new Translations('item_translations', 'item_id', ['title']),
             relations: ['tags' => new HasMany(static fn (): Mapping => $tags, 'item_id')],
         ));
         $this->log->reset();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
     }
 
     #[DataProvider('texts')]
@@ -107,7 +90,7 @@ final class LikeTest extends TestCase
     #[DataProvider('patterns')]
     public function testLikeEscapesWithABackslash(array|Filter $criteria, array $ids): void
     {
-        self::assertSame($ids, array_column($this->items->read()->rows(['id'], $criteria, ['id' => 'ASC']), 'id'));
+        self::assertSame($ids, array_column($this->items->where($criteria)->rows(['id'], ['id' => 'ASC']), 'id'));
         self::assertStringContainsString("LIKE ? ESCAPE '\\'", $this->log->queries[0]['sql']);
     }
 
@@ -132,20 +115,18 @@ final class LikeTest extends TestCase
 
     public function testTranslatedRelatedAndWriteCriteriaEscapeWithABackslash(): void
     {
-        self::assertSame([1, 2], array_column($this->items->withLocale('uk', 'en')->rows(
-            ['id'],
-            ['title LIKE' => Like::contains('%')],
-            ['id' => 'ASC'],
+        self::assertSame([1, 2], array_column($this->items->withLocale('uk', 'en')->where(['title LIKE' => Like::contains('%')])->rows(
+            ['id'], ['id' => 'ASC'],
         ), 'id'));
         self::assertStringContainsString(") LIKE ? ESCAPE '\\'", $this->log->queries[0]['sql']);
 
-        $read = $this->items->read();
-        self::assertSame([3], array_column($read->rows(['id'], Filter::related('tags', [
+        $read = $this->items;
+        self::assertSame([3], array_column($read->where(Filter::related('tags', [
             'label LIKE' => Like::endsWith('_50%'),
-        ])), 'id'));
-        self::assertSame([3, 4], array_column($read->rows(['id'], Filter::related('tags', [
+        ]))->rows(['id']), 'id'));
+        self::assertSame([3, 4], array_column($read->where(Filter::related('tags', [
             'label LIKE' => '%_50%',
-        ]), ['id' => 'ASC']), 'id'));
+        ]))->rows(['id'], ['id' => 'ASC']), 'id'));
 
         self::assertSame(1, $this->items->updateBy(['code LIKE' => Like::startsWith('C:\\')], ['code' => 'moved']));
         self::assertSame(1, $this->items->deleteBy(['code LIKE' => Like::contains('_')]));
@@ -183,25 +164,23 @@ final class LikeTest extends TestCase
         };
 
         yield 'like' => [
-            static fn (Repository $items): mixed => $items->read()->rows(['id'], ['code LIKE' => 'end\\']),
+            static fn (Repository $items): mixed => $items->where(['code LIKE' => 'end\\'])->rows(['id']),
             'code',
         ];
         yield 'not like after an escaped backslash' => [
-            static fn (Repository $items): mixed => $items->read()->count(['code NOT LIKE' => '\\\\\\']),
+            static fn (Repository $items): mixed => $items->where(['code NOT LIKE' => '\\\\\\'])->count(),
             'code',
         ];
         yield 'stringable' => [
-            static fn (Repository $items): mixed => $items->read()->exists(['code LIKE' => $pattern]),
+            static fn (Repository $items): mixed => $items->where(['code LIKE' => $pattern])->exists(),
             'code',
         ];
         yield 'translated' => [
-            static fn (Repository $items): mixed => $items->withLocale('uk')->rows(['id'], ['title LIKE' => 'x\\']),
+            static fn (Repository $items): mixed => $items->withLocale('uk')->where(['title LIKE' => 'x\\'])->rows(['id']),
             'title',
         ];
         yield 'related' => [
-            static fn (Repository $items): mixed => $items->read()->exists(
-                Filter::related('tags', ['label LIKE' => '\\']),
-            ),
+            static fn (Repository $items): mixed => $items->where(Filter::related('tags', ['label LIKE' => '\\']))->exists(),
             'label',
         ];
         yield 'write' => [

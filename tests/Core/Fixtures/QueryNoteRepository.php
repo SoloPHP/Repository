@@ -4,22 +4,22 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Tests\Core\Fixtures;
 
-use Doctrine\DBAL\Connection;
+use Solo\Repository\Database;
 use Solo\Repository\Page;
 use Solo\Repository\PageRequest;
 use Solo\Repository\Repository;
 use Solo\Repository\Visibility;
 
 /**
- * A typed repository whose own queries call the read shortcuts on $this, without read().
+ * A typed repository whose own queries call inherited methods on $this.
  *
  * @extends Repository<Note>
  */
-final readonly class ShortcutNoteRepository extends Repository
+final readonly class QueryNoteRepository extends Repository
 {
-    public function __construct(Connection $connection)
+    public function __construct(Database $db)
     {
-        parent::__construct($connection, NoteRepository::mapping());
+        parent::__construct($db, NoteRepository::mapping());
     }
 
     public function titleOf(int|string $id): ?string
@@ -34,7 +34,7 @@ final readonly class ShortcutNoteRepository extends Repository
 
     public function byTitle(string $title): ?Note
     {
-        return $this->findOneBy(['title' => $title]);
+        return $this->where(['title' => $title])->first();
     }
 
     /**
@@ -49,40 +49,40 @@ final readonly class ShortcutNoteRepository extends Repository
     /** @return list<Note> */
     public function open(): array
     {
-        return $this->findBy(['done' => 0], ['id' => 'ASC']);
+        return $this->where(['done' => 0])->all(['id' => 'ASC']);
     }
 
     /** @return Page<Note> */
     public function openPage(int $page, int $perPage): Page
     {
-        return $this->page(new PageRequest($page, $perPage, ['title' => 'ASC']), ['done' => 0]);
+        return $this->where(['done' => 0])->page(new PageRequest($page, $perPage, ['title' => 'ASC']));
     }
 
     public function hasOpen(): bool
     {
-        return $this->exists(['done' => 0]);
+        return $this->where(['done' => 0])->exists();
     }
 
     public function openCount(): int
     {
-        return $this->count(['done' => 0]);
+        return $this->where(['done' => 0])->count();
     }
 
     /** @return list<array<string, mixed>> */
     public function summary(): array
     {
-        return $this->rows(['id', 'done'], [], ['id' => 'DESC']);
+        return $this->rows(['id', 'done'], ['id' => 'DESC']);
     }
 
     /** @return list<mixed> */
     public function openTitles(): array
     {
-        return $this->pluck('title', ['done' => 0], ['title' => 'ASC']);
+        return $this->where(['done' => 0])->pluck('title', ['title' => 'ASC']);
     }
 
     public function latestTitle(): mixed
     {
-        return $this->value('title', [], ['id' => 'DESC']);
+        return $this->value('title', ['id' => 'DESC']);
     }
 
     public function total(): int

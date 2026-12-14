@@ -5,32 +5,21 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use DateTimeImmutable;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 use Solo\Repository\Mapping;
 use Solo\Repository\Page;
 use Solo\Repository\PageRequest;
 use Solo\Repository\Repository;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Visibility;
 
-final class PageTest extends TestCase
+final class PageTest extends SqliteTestCase
 {
-    private Connection $connection;
-    private QueryLog $log;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        parent::setUp();
         $this->connection->executeStatement(
             'CREATE TABLE items (id INTEGER PRIMARY KEY, created_at DATETIME NOT NULL, deleted_at DATETIME)',
         );
@@ -44,11 +33,6 @@ final class PageTest extends TestCase
             ]);
         }
         $this->log->reset();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
     }
 
     public function testRequestNormalizesTheOrderAndCountsTheOffset(): void
@@ -206,7 +190,7 @@ final class PageTest extends TestCase
     #[DataProvider('orderedPages')]
     public function testTiesOfTheRequestedOrderFallToTheKey(int $page, array $orderBy, array $ids, string $sql): void
     {
-        $result = $this->items()->read()->page(new PageRequest($page, 3, $orderBy));
+        $result = $this->items()->page(new PageRequest($page, 3, $orderBy));
 
         self::assertSame($ids, array_column($result->items, 'id'));
         self::assertStringContainsString($sql, $this->log->statements()[0]);
@@ -227,7 +211,7 @@ final class PageTest extends TestCase
 
     public function testThePageCountsOnlyWhenItsRowsCannotTellTheTotal(): void
     {
-        $query = $this->items()->read();
+        $query = $this->items();
 
         $full = $query->page(new PageRequest(1, 4));
         self::assertSame([4, 6], [count($full->items), $full->total]);
@@ -243,25 +227,25 @@ final class PageTest extends TestCase
     public function testThePageAndItsTotalReadTheSameRows(): void
     {
         $since = ['created_at >=' => new DateTimeImmutable('2026-01-02 00:00:00')];
-        $active = $this->items()->read();
+        $active = $this->items();
 
-        $page = $active->page(new PageRequest(1, 2), $since);
+        $page = $active->where($since)->page(new PageRequest(1, 2));
         self::assertSame([3, 4], array_column($page->items, 'id'));
         self::assertSame(4, $page->total);
         self::assertStringContainsString('"br_base"."deleted_at" IS NULL', $this->log->statements()[1]);
 
-        $all = $active->withVisibility(Visibility::All)->page(new PageRequest(3, 2), $since);
+        $all = $active->withVisibility(Visibility::All)->where($since)->page(new PageRequest(3, 2));
         self::assertSame([7], array_column($all->items, 'id'));
         self::assertSame(5, $all->total);
 
-        $none = $active->page(new PageRequest(1, 2), ['id' => 99]);
+        $none = $active->where(['id' => 99])->page(new PageRequest(1, 2));
         self::assertSame([[], 0], [$none->items, $none->total]);
     }
 
     /** @return Repository<object> */
     private function items(): Repository
     {
-        return new Repository($this->connection, new Mapping(
+        return new Repository($this->db, new Mapping(
             table: 'items',
             columns: [
                 'id' => Types::INTEGER,

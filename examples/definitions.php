@@ -7,9 +7,7 @@ namespace Solo\Repository\Examples;
 // Example models are kept together for readability.
 // phpcs:disable PSR1.Classes.ClassDeclaration.MultipleClasses
 
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\ParameterType;
-use Doctrine\DBAL\Types\Types;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
 use Solo\Repository\Load;
 use Solo\Repository\Mapping;
@@ -17,12 +15,13 @@ use Solo\Repository\Relations\BelongsTo;
 use Solo\Repository\Relations\BelongsToMany;
 use Solo\Repository\Repository;
 use Solo\Repository\Translations;
+use Solo\Repository\Type;
 use Solo\Repository\Visibility;
 
 /**
  * Примеры API Solo Repository; каталог запускается также из relations.php.
  * Функции ниже — независимые примеры, не запускаются при подключении файла.
- * Схема БД, Connection и транзакционные границы принадлежат приложению.
+ * Приложение управляет схемой, подключением и границами транзакций.
  */
 
 final readonly class Category
@@ -86,17 +85,17 @@ final class Product
 }
 
 /**
- * Связи ссылаются на Mapping цели: загрузка идёт через Connection владельца.
+ * Для загрузки связей используется соединение владельца и Mapping связанной модели.
  *
  * @return Repository<Product>
  */
-function productRepository(Connection $db): Repository
+function productRepository(Database $db): Repository
 {
     $categories = new Mapping(
         table: 'categories',
         columns: [
-            'id' => Types::INTEGER,
-            'deleted_at' => Types::DATETIME_IMMUTABLE,
+            'id' => Type::Integer,
+            'deleted_at' => Type::DateTime,
         ],
         hydrate: static fn(array $row): Category => new Category($row['id'], $row['name']),
         translations: new Translations(
@@ -111,10 +110,10 @@ function productRepository(Connection $db): Repository
     $tags = new Mapping(
         table: 'tags',
         columns: [
-            'id' => Types::INTEGER,
-            'slug' => Types::STRING,
-            'enabled' => Types::BOOLEAN,
-            'deleted_at' => Types::DATETIME_IMMUTABLE,
+            'id' => Type::Integer,
+            'slug' => Type::String,
+            'enabled' => Type::Boolean,
+            'deleted_at' => Type::DateTime,
         ],
         hydrate: static fn(array $row): Tag => new Tag($row['id'], $row['slug'], $row['name']),
         translations: new Translations(
@@ -127,36 +126,34 @@ function productRepository(Connection $db): Repository
     );
 
     return new Repository(
-        connection: $db,
+        db: $db,
         mapping: new Mapping(
             table: 'products',
-            primaryKey: 'id',
-            generatedId: true,
             columns: [
-                'id' => Types::INTEGER,
-                'category_id' => Types::INTEGER,
-                'sku' => Types::STRING,
-                'price' => Types::DECIMAL,
-                'status' => Types::STRING,
-                'deleted_at' => Types::DATETIME_IMMUTABLE,
+                'id' => Type::Integer,
+                'category_id' => Type::Integer,
+                'sku' => Type::String,
+                'price' => Type::Decimal,
+                'status' => Type::String,
+                'deleted_at' => Type::DateTime,
             ],
             hydrate: Product::fromRow(...),
             translations: new Translations(
                 table: 'product_translations',
                 foreignKey: 'product_id',
-                columns: ['name' => Types::STRING, 'description' => Types::TEXT],
+                columns: ['name', 'description'],
                 defaultLocale: 'en',
             ),
             softDeleteColumn: 'deleted_at',
             relations: [
                 'category' => new BelongsTo(
-                    target: static fn(): Mapping => $categories,
+                    target: $categories,
                     foreignKey: 'category_id',
                     assign: static fn(Product $product, ?Category $category): Product =>
                         $product->setCategory($category),
                 ),
                 'tags' => new BelongsToMany(
-                    target: static fn(): Mapping => $tags,
+                    target: $tags,
                     pivotTable: 'product_tags',
                     foreignPivotKey: 'product_id',
                     relatedPivotKey: 'tag_id',
@@ -180,16 +177,14 @@ function catalog(Repository $products): array
 {
     return $products
         ->withLocale('uk', fallback: 'en')
+        ->where(['status' => 'active', 'price >=' => '50.00'])
+        ->where(Filter::any(['name LIKE' => 'Стіл%'], ['name LIKE' => 'Table%']))
+        ->where(Filter::related('tags', ['slug' => 'sale', 'enabled' => true]))
         ->with([
             'category',
             new Load('tags', criteria: ['enabled' => true], orderBy: ['name' => 'ASC', 'id' => 'ASC']),
         ])
-        ->findBy(
-            criteria: Filter::all(
-                ['status' => 'active', 'price >=' => '50.00'],
-                Filter::any(['name LIKE' => 'Стіл%'], ['name LIKE' => 'Table%']),
-                Filter::related('tags', ['slug' => 'sale', 'enabled' => true]),
-            ),
+        ->all(
             orderBy: ['name' => 'ASC', 'id' => 'ASC'],
             limit: 20,
             offset: 0,
@@ -213,33 +208,30 @@ function independentReads(Repository $products, int $id): array
 /** @param Repository<Product> $products */
 function relationPredicates(Repository $products): array
 {
-    return $products->findBy(
-        Filter::all(
-            // Это два EXISTS: товар имеет sale-тег и отдельно new-тег.
-            Filter::related('tags', ['slug' => 'sale']),
-            Filter::related('tags', ['slug' => 'new']),
-            // Нет ни одного видимого disabled-тега.
-            Filter::not(Filter::related('tags', ['enabled' => false])),
-        ),
-        orderBy: ['id' => 'ASC'],
-    );
+    return $products->where(Filter::all(
+        // Это два EXISTS: товар имеет sale-тег и отдельно new-тег.
+        Filter::related('tags', ['slug' => 'sale']),
+        Filter::related('tags', ['slug' => 'new']),
+        // Нет ни одного видимого disabled-тега.
+        Filter::not(Filter::related('tags', ['enabled' => false])),
+    ))->all(orderBy: ['id' => 'ASC']);
 }
 
 /**
- * Запись продукта, переводов и связей атомарна на одном Connection.
+ * Продукт, переводы и связи сохраняются в одной транзакции.
  * categoryId и tagIds должны ссылаться на существующие записи.
  *
  * @param Repository<Product> $products
  * @param list<int> $tagIds
  */
 function createProduct(
-    Connection $db,
+    Database $db,
     Repository $products,
     int $categoryId,
     array $tagIds,
 ): int|string {
-    return $db->transactional(static function () use ($products, $categoryId, $tagIds): int|string {
-        $id = $products->insertGetId([
+    return $db->transaction(static function () use ($products, $categoryId, $tagIds): int|string {
+        $id = $products->insertAndGetId([
             'category_id' => $categoryId,
             'sku' => 'TABLE-01',
             'price' => '199.90',
@@ -275,9 +267,9 @@ function translationEditor(Repository $products, int $id): ?array
  * @param Repository<Product> $products
  * @param list<int> $tagIds
  */
-function updateProduct(Connection $db, Repository $products, int $id, array $tagIds): void
+function updateProduct(Database $db, Repository $products, int $id, array $tagIds): void
 {
-    $db->transactional(static function () use ($products, $id, $tagIds): void {
+    $db->transaction(static function () use ($products, $id, $tagIds): void {
         $products->update($id, ['sku' => 'TABLE-02']);
         $products->translations()->save($id, 'uk', ['name' => 'Стіл 2']);
         $products->links('tags')->sync($id, $tagIds);
@@ -302,9 +294,8 @@ function adminRead(Repository $products, int $id): ?Product
  */
 function partialRows(Repository $products): array
 {
-    return $products->withLocale('uk', fallback: 'en')->rows(
+    return $products->withLocale('uk', fallback: 'en')->where(['status' => 'active'])->rows(
         columns: ['id', 'sku', 'name'],
-        criteria: ['status' => 'active'],
         orderBy: ['id' => 'ASC'],
         limit: 100,
     );
@@ -319,31 +310,18 @@ function partialRows(Repository $products): array
  */
 function exportProducts(Repository $products, $output): void
 {
-    foreach (
-        $products->withLocale('uk', fallback: 'en')->iterateById(
-            criteria: ['status' => 'active'],
-            batchSize: 500,
-        ) as $product
-    ) {
+    $active = $products->withLocale('uk', fallback: 'en')->where(['status' => 'active']);
+    foreach ($active->iterateById() as $product) {
         fputcsv($output, [$product->id, $product->sku, $product->name], ',', '"', '');
     }
 }
 
-/**
- * Отчёт с GROUP BY остаётся обычным DBAL-запросом.
- * Soft delete задаётся явно; результат — отдельная проекция, без Product mapper.
- * Параметры типов DBAL не преобразуют автоматически типы возвращённых строк.
- */
-function stockReport(Connection $db): array
+/** Для отчётов можно использовать SQL с параметрами на том же соединении. */
+function stockReport(Database $db): array
 {
-    return $db->createQueryBuilder()
-        ->select('p.category_id', 'COUNT(*) AS product_count')
-        ->from('products', 'p')
-        ->where('p.deleted_at IS NULL')
-        ->andWhere('p.status = :status')
-        ->setParameter('status', 'active', ParameterType::STRING)
-        ->groupBy('p.category_id')
-        ->orderBy('p.category_id', 'ASC')
-        ->executeQuery()
-        ->fetchAllAssociative();
+    return $db->fetchAll(
+        'SELECT category_id, COUNT(*) AS product_count FROM products '
+        . 'WHERE deleted_at IS NULL AND status = :status GROUP BY category_id ORDER BY category_id',
+        ['status' => 'active'],
+    );
 }

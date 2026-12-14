@@ -22,10 +22,10 @@ features:
     details: Map an existing table to ordinary PHP objects, or let a model's constructor give the columns and the hydrator. Values are converted before the model is built; partial reads return typed rows.
   - icon: 🔎
     title: Reusable queries
-    details: Branch independent ReadQuery settings for locale, visibility, and includes. Group criteria with Filter, select related owners with EXISTS or a BelongsTo path such as `category.name`, search with LIKE patterns that escape the same way on every database, and read pages that keep tied rows in place and count only when they must.
+    details: Reuse filters with `where()` and set locale, visibility and relations independently. Group criteria with Filter, select related owners with EXISTS or a BelongsTo path such as `category.name`, search with LIKE patterns that escape the same way on every database, and read pages that keep tied rows in place and count only when they must.
   - icon: ✍️
     title: Explicit writes
-    details: CRUD returns affected rows or a requested ID. Atomic bulk inserts and pivot writes join the application's transactions.
+    details: Choose an affected count, a generated ID or a model. Atomic bulk inserts and pivot writes join the application's transactions.
   - icon: 🌐
     title: Consistent translations
     details: Per-field fallback uses the same value in SELECT, WHERE, and ORDER BY. Translation editing has a separate PATCH upsert API.
@@ -34,7 +34,7 @@ features:
     details: Load four relation types and nested paths in batches. Assign related objects to mutable or immutable models without lazy proxies.
   - icon: 🛠️
     title: SQL when you need it
-    details: Use the application's Connection for aggregates, custom SQL, and locks; take transaction boundaries through TransactionManager or DBAL. Schema and migrations remain explicit.
+    details: Run parameterized SQL and repository operations in a shared transaction with Database.
 ---
 
 <style>
@@ -53,12 +53,12 @@ features:
 
 ## Map, write, and read
 
-The application owns its schema and supplies `$db`, a DBAL `Connection`.
+The application owns its schema and supplies `$db`, a `Solo\Repository\Database`.
 For an existing `products` table with a generated integer `id`, `sku`, and
 decimal `price`:
 
 ```php
-use Doctrine\DBAL\Types\Types;
+use Solo\Repository\Type;
 use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
 use Solo\Repository\Repository;
@@ -73,23 +73,22 @@ final readonly class Product
 $products = new Repository($db, Mapping::of(
     Product::class,
     table: 'products',
-    types: ['price' => Types::DECIMAL],
+    types: ['price' => Type::Decimal],
 ));
 
-$id = $products->insertGetId(['sku' => 'CHAIR', 'price' => '49.90']);
+$id = $products->insertAndGetId(['sku' => 'CHAIR', 'price' => '49.90']);
 $products->update($id, ['price' => '59.90']);
-$product = $products->read()->find($id); // Product|null
+$product = $products->find($id); // Product|null
 
-$page = $products->read()->page(
+$page = $products->where(['price >=' => '50.00'])->page(
     new PageRequest(page: 1, perPage: 20, orderBy: ['price' => 'ASC']),
-    criteria: ['price >=' => '50.00'],
 );
 ```
 
 `Mapping::of()` takes the columns and the hydrator from the constructor and
 names only the columns whose type the default misreads; a model built another
-way gets `new Mapping(table:, columns:, hydrate:)`. Writes do not reread a
-model automatically; `rows()` supports projections without hydration. Read the
+way gets `new Mapping(table:, columns:, hydrate:)`. `insertAndFetch()` and `updateAndFetch()` return stored models.
+`rows()` supports projections without hydration. Read the
 [getting-started guide](./guide/index.md) and [API reference](./guide/api.md) for
 translations, relations, visibility, and transaction contracts.
 

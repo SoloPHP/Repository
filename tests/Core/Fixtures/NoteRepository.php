@@ -4,30 +4,24 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Tests\Core\Fixtures;
 
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\Types\Types;
+use Solo\Repository\MappedRepository;
 use Solo\Repository\Mapping;
-use Solo\Repository\Repository;
+use Solo\Repository\Type;
 
 /**
- * A typed repository: the mapping is fixed in the constructor, so a container
+ * A typed repository: the class defines its mapping, so a container
  * can inject it by class, and the table's own queries live beside it.
  *
- * @extends Repository<Note>
+ * @extends MappedRepository<Note>
  */
-final readonly class NoteRepository extends Repository
+final readonly class NoteRepository extends MappedRepository
 {
-    public function __construct(Connection $connection)
-    {
-        parent::__construct($connection, self::mapping());
-    }
-
     /** @return Mapping<Note> */
     public static function mapping(): Mapping
     {
         return new Mapping(
             table: 'notes',
-            columns: ['id' => Types::INTEGER, 'title' => Types::STRING, 'done' => Types::SMALLINT],
+            columns: ['id' => Type::Integer, 'title' => Type::String, 'done' => Type::SmallInt],
             hydrate: static fn (array $row): Note => new Note(...$row),
         );
     }
@@ -35,6 +29,6 @@ final readonly class NoteRepository extends Repository
     /** @return list<Note> */
     public function open(): array
     {
-        return $this->read()->findBy(['done' => 0], ['id' => 'ASC']);
+        return $this->where(['done' => 0])->all(['id' => 'ASC']);
     }
 }

@@ -20,6 +20,9 @@ use Solo\Repository\Relations\Relation;
  */
 final readonly class Mapping
 {
+    /** @var array<string, string> */
+    public array $columns;
+
     /** @var (Closure(array<string, mixed>): T)|null NULL for a mapping that is never read into entities. */
     public ?Closure $hydrate;
 
@@ -30,12 +33,13 @@ final readonly class Mapping
     private array $readColumns;
 
     /**
-     * @param array<string, string> $columns
+     * @param array<string, Type|string> $columns
      * @param (callable(array<string, mixed>): T)|null $hydrate NULL for a table read only through rows(),
-     *                                                       aggregates and queryBuilder(); reads that build
+     *                                                       aggregates and dbalQuery(); reads that build
      *                                                       entities then throw before SQL.
      * @param string|null $primaryKey NULL for a table without a single-column key, such as one with a
      *                                composite key; its rows are then read and changed by criteria only.
+     * @param bool|null $generatedId NULL infers generation for integer primary keys only.
      * @param array<string, Relation> $relations
      * @param list<string> $pageOrderKey The columns that identify a row of a table without a primary
      *                                   key, such as those of its composite key, which ReadQuery::page()
@@ -46,10 +50,10 @@ final readonly class Mapping
      */
     public function __construct(
         public string $table,
-        public array $columns,
+        array $columns,
         ?callable $hydrate = null,
         public ?string $primaryKey = 'id',
-        bool $generatedId = true,
+        ?bool $generatedId = null,
         public ?string $softDeleteColumn = null,
         public ?Translations $translations = null,
         public array $relations = [],
@@ -60,20 +64,19 @@ final readonly class Mapping
         if ($primaryKey !== null) {
             Identifier::assert($primaryKey);
         }
-        self::validateColumns($columns);
+        $this->columns = self::normalizeColumns($columns);
         $this->validateRelations($relations);
 
-        if ($translations !== null && array_intersect_key($columns, $translations->columns) !== []) {
+        $translated = $translations->types ?? [];
+        if (array_intersect_key($columns, $translated) !== []) {
             throw new InvalidArgumentException('Translated columns must not overlap with base columns.');
         }
 
-        if ($primaryKey !== null) {
-            $this->validatePrimaryKey($primaryKey, $generatedId);
-        } elseif ($translations !== null) {
+        if ($primaryKey === null && $translations !== null) {
             throw new InvalidArgumentException('Translations require a primary key.');
         }
+        $this->generatedId = $primaryKey !== null && $this->resolveGeneratedId($primaryKey, $generatedId);
         $this->validatePageOrderKey($pageOrderKey);
-        $this->generatedId = $primaryKey !== null && $generatedId;
 
         if ($softDeleteColumn !== null) {
             Identifier::assert($softDeleteColumn);
@@ -91,7 +94,7 @@ final readonly class Mapping
         }
 
         $this->hydrate = $hydrate === null ? null : Closure::fromCallable($hydrate);
-        $this->readColumns = $columns + ($translations->columns ?? []);
+        $this->readColumns = $this->columns + $translated;
     }
 
     /**
@@ -103,7 +106,7 @@ final readonly class Mapping
      *
      * @template M of object
      * @param class-string<M> $model
-     * @param array<string, string> $types Column => DBAL type name, for the columns the defaults miss.
+     * @param array<string, Type|string> $types Column => type, for the columns the defaults miss.
      * @param list<string> $except Parameters with defaults that the table has no column for.
      * @param array<string, Relation> $relations
      * @param list<string> $pageOrderKey
@@ -115,13 +118,13 @@ final readonly class Mapping
         array $types = [],
         array $except = [],
         ?string $primaryKey = 'id',
-        bool $generatedId = true,
+        ?bool $generatedId = null,
         ?string $softDeleteColumn = null,
         ?Translations $translations = null,
         array $relations = [],
         array $pageOrderKey = [],
     ): self {
-        [$columns, $hydrate] = ModelColumns::of($model, $types, $except, $translations->columns ?? []);
+        [$columns, $hydrate] = ModelColumns::of($model, $types, $except, $translations->types ?? []);
 
         return new self(
             table: $table,
@@ -199,12 +202,12 @@ final readonly class Mapping
      * @internal The relation a path follows, which only BelongsTo can be: one target row per owner.
      * @return BelongsTo<object, object>
      */
-    public function requireBelongsTo(string $name, string $path): BelongsTo
+    public function requireBelongsTo(string $name): BelongsTo
     {
         $relation = $this->relation($name);
         if (!$relation instanceof BelongsTo) {
             throw new InvalidArgumentException(
-                sprintf('%s follows BelongsTo relations only; "%s" is not one.', $path, $name),
+                sprintf('An order path follows BelongsTo relations only; "%s" is not one.', $name),
             );
         }
 
@@ -230,7 +233,7 @@ final readonly class Mapping
         }
     }
 
-    private function validatePrimaryKey(string $primaryKey, bool $generatedId): void
+    private function resolveGeneratedId(string $primaryKey, ?bool $generatedId): bool
     {
         $keyType = KeyType::of($this->columnType($primaryKey));
         if ($keyType === null) {
@@ -239,9 +242,11 @@ final readonly class Mapping
             );
         }
 
-        if ($generatedId && $keyType !== KeyType::Integer) {
+        if ($generatedId === true && $keyType !== KeyType::Integer) {
             throw new InvalidArgumentException('Generated IDs require a smallint, integer or bigint primary key.');
         }
+
+        return $generatedId ?? $keyType === KeyType::Integer;
     }
 
     /** @param array<mixed> $pageOrderKey */
@@ -267,10 +272,15 @@ final readonly class Mapping
         }
     }
 
-    /** @param array<mixed> $columns */
-    private static function validateColumns(array $columns): void
+    /**
+     * @param array<mixed> $columns
+     * @return array<string, string>
+     */
+    private static function normalizeColumns(array $columns): array
     {
+        $normalized = [];
         foreach ($columns as $column => $type) {
+            $type = $type instanceof Type ? $type->value : $type;
             if (!is_string($column)) {
                 throw new InvalidArgumentException('Mapping columns must be keyed by column names.');
             }
@@ -283,6 +293,9 @@ final readonly class Mapping
                     sprintf('Column "%s" must use a registered DBAL type name.', $column),
                 );
             }
+            $normalized[$column] = $type;
         }
+
+        return $normalized;
     }
 }

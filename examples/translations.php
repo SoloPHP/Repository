@@ -5,16 +5,16 @@ declare(strict_types=1);
 // Run after composer install: php examples/translations.php
 require dirname(__DIR__) . '/vendor/autoload.php';
 
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Types\Types;
+use Solo\Repository\Database;
 use Solo\Repository\Mapping;
 use Solo\Repository\Repository;
 use Solo\Repository\Translations;
+use Solo\Repository\Type;
 
-$db = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]);
-$db->executeStatement('PRAGMA foreign_keys = ON');
-$db->executeStatement('CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL)');
-$db->executeStatement(
+$db = Database::connect(['driver' => 'sqlite', 'memory' => true]);
+$db->execute('PRAGMA foreign_keys = ON');
+$db->execute('CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT NOT NULL)');
+$db->execute(
     'CREATE TABLE product_translations ('
     . 'product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE, '
     . 'locale VARCHAR(12) NOT NULL, name VARCHAR(255), description TEXT, '
@@ -23,10 +23,10 @@ $db->executeStatement(
 
 /** @var Repository<stdClass> $products */
 $products = new Repository(
-    connection: $db,
+    db: $db,
     mapping: new Mapping(
         table: 'products',
-        columns: ['id' => Types::INTEGER, 'sku' => Types::STRING],
+        columns: ['id' => Type::Integer, 'sku' => Type::String],
         hydrate: static fn(array $row): stdClass => (object) $row,
         translations: new Translations(
             table: 'product_translations',
@@ -38,19 +38,19 @@ $products = new Repository(
 );
 $translations = $products->translations();
 
-$chairId = $db->transactional(static function () use ($products, $translations): int|string {
-    $id = $products->insertGetId(['sku' => 'CHAIR']);
+$chairId = $db->transaction(static function () use ($products, $translations): int|string {
+    $id = $products->insertAndGetId(['sku' => 'CHAIR']);
     $translations->save($id, 'en', ['name' => 'Chair', 'description' => 'Wooden chair']);
     $translations->save($id, 'uk', ['name' => null, 'description' => 'Дерев’яний стілець']);
 
     return $id;
 });
-$lampId = $products->insertGetId(['sku' => 'LAMP']);
+$lampId = $products->insertAndGetId(['sku' => 'LAMP']);
 $translations->save($lampId, 'en', ['name' => 'Lamp']);
 $translations->save($lampId, 'uk', ['name' => '']); // An intentional empty value, not a fallback request.
 
 $localized = $products->withLocale('uk', fallback: 'en');
-$matches = $localized->rows(['id', 'name', 'description'], ['name LIKE' => 'Cha%'], ['name' => 'ASC']);
+$matches = $localized->where(['name LIKE' => 'Cha%'])->rows(['id', 'name', 'description'], ['name' => 'ASC']);
 if ($matches !== [['id' => $chairId, 'name' => 'Chair', 'description' => 'Дерев’яний стілець']]) {
     throw new RuntimeException('Projection and filtering must resolve the same translated value.');
 }
@@ -67,4 +67,3 @@ foreach ($localized->iterateById(batchSize: 1) as $product) {
 }
 $translations->delete($chairId, 'uk');
 echo 'After deleting uk: ' . $localized->find($chairId)->name . PHP_EOL;
-$db->close();

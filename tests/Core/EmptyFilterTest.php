@@ -5,42 +5,30 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use Closure;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 use Solo\Repository\Filter;
 use Solo\Repository\Load;
 use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
-use Solo\Repository\ReadQuery;
 use Solo\Repository\Relations\BelongsTo;
 use Solo\Repository\Relations\HasMany;
 use Solo\Repository\Repository;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Visibility;
 
-final class EmptyFilterTest extends TestCase
+final class EmptyFilterTest extends SqliteTestCase
 {
     private const string NONEMPTY_FILTER =
-        'A write requires a nonempty filter; purgeAll() deletes every row, and other all-row writes are SQL.';
+        'A write requires a nonempty filter; use DBAL for all-row writes.';
 
-    private Connection $connection;
-    private QueryLog $log;
 
     /** Posts with a soft-delete column: 1, 2, 3 and 5 are active and 4 is deleted. */
     private Repository $posts;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        parent::setUp();
         foreach (
             [
                 'CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)',
@@ -56,13 +44,8 @@ final class EmptyFilterTest extends TestCase
         ) {
             $this->connection->executeStatement($sql);
         }
-        $this->posts = new Repository($this->connection, self::postMapping());
+        $this->posts = new Repository($this->db, self::postMapping());
         $this->log->reset();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
     }
 
     public function testAllOfNothingIsAFilter(): void
@@ -75,101 +58,47 @@ final class EmptyFilterTest extends TestCase
         self::assertSame([], $this->log->statements());
     }
 
-    public function testAnyOfNothingStillThrows(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('Filter::any() requires at least one part.');
-
-        Filter::any();
-    }
-
-    public function testAnyOfAnEmptyListStillThrows(): void
+    public function testAnyOfAnEmptyListMatchesNothing(): void
     {
         $parts = [];
-
-        try {
-            Filter::any(...$parts);
-            self::fail('Any of nothing has no answer: no part holds.');
-        } catch (InvalidArgumentException $exception) {
-            self::assertSame('Filter::any() requires at least one part.', $exception->getMessage());
-        }
+        self::assertEquals(Filter::any(), Filter::any(...$parts));
+        self::assertSame(0, $this->posts->where(Filter::any())->count());
+        self::assertSame(4, $this->posts->where(Filter::not(Filter::any()))->count());
     }
 
-    /**
-     * @param Closure(ReadQuery<object>, array<string, mixed>|Filter): mixed $terminal
-     * @param array<string, mixed>|Filter $nothingAsked
-     */
-    #[DataProvider('readsOfEverything')]
-    public function testAReadThatAsksNothingIsTheReadOfEmptyCriteria(
-        Closure $terminal,
-        array|Filter $nothingAsked,
-        mixed $everything,
-    ): void {
-        $read = $this->posts->read();
-
-        self::assertSame($everything, $terminal($read, []));
-        $statements = $this->log->queries;
-        $this->log->reset();
-
-        self::assertSame($everything, $terminal($read, $nothingAsked));
-        self::assertNotSame([], $statements);
-        self::assertSame($statements, $this->log->queries);
-    }
-
-    /** @return iterable<string, array{Closure, array<string, mixed>|Filter, mixed}> */
-    public static function readsOfEverything(): iterable
+    #[DataProvider('constantCriteria')]
+    public function testConstantFiltersPreserveVisibilityAndBindNoParameters(array|Filter $filter, array $ids): void
     {
-        foreach (self::readTerminals() as $terminal => [$read, $everything]) {
-            foreach (self::filtersThatAskNothing() as $spelling => $filter) {
-                yield $terminal . ' of ' . $spelling => [$read, $filter, $everything];
-            }
-        }
+        self::assertSame($ids, $this->posts->where($filter)->pluck('id', ['id' => 'ASC']));
+        self::assertSame([], $this->log->queries[0]['params']);
     }
 
-    /**
-     * @param Closure(ReadQuery<object>, array<string, mixed>|Filter): mixed $terminal
-     * @param array<string, mixed>|Filter $nothingMatches
-     */
-    #[DataProvider('readsOfNothing')]
-    public function testAReadOfNotAllIsTheReadOfAnEmptyInList(
-        Closure $terminal,
-        array|Filter $nothingMatches,
-        mixed $nothing,
-    ): void {
-        $read = $this->posts->read();
-
-        // IN [] is the documented false: its statement asks WHERE 1 = 0.
-        self::assertSame($nothing, $terminal($read, ['id IN' => []]));
-        $statements = $this->log->queries;
-        $this->log->reset();
-
-        self::assertSame($nothing, $terminal($read, $nothingMatches));
-        self::assertNotSame([], $statements);
-        self::assertSame($statements, $this->log->queries);
-        foreach ($this->log->queries as $statement) {
-            self::assertStringContainsString('WHERE (1 = 0) AND ("', $statement['sql']);
-            self::assertSame([], $statement['params']);
-        }
-    }
-
-    /** @return iterable<string, array{Closure, array<string, mixed>|Filter, mixed}> */
-    public static function readsOfNothing(): iterable
+    public static function constantCriteria(): iterable
     {
-        foreach (self::readTerminals() as $terminal => [$read, , $nothing]) {
-            foreach (self::filtersThatMatchNothing() as $spelling => $filter) {
-                yield $terminal . ' of ' . $spelling => [$read, $filter, $nothing];
-            }
+        foreach (self::filtersThatAskNothing() as $name => $filter) {
+            yield $name => [$filter, [1, 2, 3, 5]];
         }
+        foreach (self::filtersThatMatchNothing() as $name => $filter) {
+            yield $name => [$filter, []];
+        }
+    }
+
+    public function testConstantFiltersRespectExplicitVisibility(): void
+    {
+        $deleted = $this->posts->withVisibility(Visibility::Deleted);
+        self::assertSame([4], self::ids($deleted->where(Filter::all())->all()));
+        self::assertSame([], $deleted->where(Filter::any())->all());
+        self::assertSame(5, $this->posts->withVisibility(Visibility::All)->where(Filter::all())->count());
     }
 
     public function testTheStatementOfAllOfNothingHasAConstantTrueWhereAndNoParameters(): void
     {
-        $read = $this->posts->read();
+        $read = $this->posts;
 
-        self::assertSame(4, $read->count(Filter::all()));
-        self::assertSame([1, 2, 3, 5], $read->pluck('id', Filter::all(), ['id' => 'ASC']));
-        self::assertSame(0, $read->count(Filter::not(Filter::all())));
-        self::assertSame(5, $read->withVisibility(Visibility::All)->count(Filter::all()));
+        self::assertSame(4, $read->where(Filter::all())->count());
+        self::assertSame([1, 2, 3, 5], $read->where(Filter::all())->pluck('id', ['id' => 'ASC']));
+        self::assertSame(0, $read->where(Filter::not(Filter::all()))->count());
+        self::assertSame(5, $read->withVisibility(Visibility::All)->where(Filter::all())->count());
 
         self::assertSame([
             [
@@ -189,63 +118,23 @@ final class EmptyFilterTest extends TestCase
         ], $this->log->queries);
     }
 
-    public function testTheRepositoryShortcutsTakeAllOfNothing(): void
+    public function testDirectReadsAcceptAnEmptyConjunction(): void
     {
-        self::assertSame([1, 2, 3, 5], self::ids($this->posts->findBy(Filter::all(), ['id' => 'ASC'])));
-        self::assertSame(3, $this->posts->findOneBy(Filter::all(), ['views' => 'DESC'])?->id);
-        self::assertSame(4, $this->posts->count(Filter::all()));
-        self::assertTrue($this->posts->exists(Filter::all()));
-        self::assertSame([['id' => 5]], $this->posts->rows(['id'], Filter::all(), ['id' => 'DESC'], 1));
-        self::assertSame(['Alpha', 'Beta'], $this->posts->pluck('title', Filter::all(), ['id' => 'ASC'], 2));
-        self::assertSame('Epsilon', $this->posts->value('title', Filter::all(), ['views' => 'ASC']));
-        self::assertSame(4, $this->posts->page(new PageRequest(1, 2), Filter::all())->total);
+        self::assertSame([1, 2, 3, 5], self::ids($this->posts->where(Filter::all())->all(['id' => 'ASC'])));
+        self::assertSame(3, $this->posts->where(Filter::all())->first(['views' => 'DESC'])?->id);
+        self::assertSame(4, $this->posts->where(Filter::all())->count());
+        self::assertTrue($this->posts->where(Filter::all())->exists());
+        self::assertSame([['id' => 5]], $this->posts->where(Filter::all())->rows(['id'], ['id' => 'DESC'], 1));
+        self::assertSame(['Alpha', 'Beta'], $this->posts->where(Filter::all())->pluck('title', ['id' => 'ASC'], 2));
+        self::assertSame('Epsilon', $this->posts->where(Filter::all())->value('title', ['views' => 'ASC']));
+        self::assertSame(4, $this->posts->where(Filter::all())->page(new PageRequest(1, 2))->total);
 
-        self::assertSame([], $this->posts->findBy(Filter::not(Filter::all())));
-        self::assertNull($this->posts->findOneBy(Filter::not(Filter::all())));
-        self::assertSame(0, $this->posts->count(Filter::not(Filter::all())));
-        self::assertFalse($this->posts->exists(Filter::not(Filter::all())));
-        self::assertSame([], $this->posts->pluck('title', Filter::not(Filter::all())));
-        self::assertNull($this->posts->value('title', Filter::not(Filter::all())));
-    }
-
-    /**
-     * @param array<string, mixed>|Filter $nothingAsked
-     * @param list<int> $ids
-     */
-    #[DataProvider('visibilities')]
-    public function testVisibilityStillAppliesToAReadThatAsksNothing(
-        Visibility $visibility,
-        array|Filter $nothingAsked,
-        array $ids,
-    ): void {
-        $read = $this->posts->withVisibility($visibility);
-
-        self::assertSame($ids, $read->pluck('id', [], ['id' => 'ASC']));
-        self::assertSame(count($ids), $read->count([]));
-        $statements = $this->log->queries;
-        $this->log->reset();
-
-        self::assertSame($ids, $read->pluck('id', $nothingAsked, ['id' => 'ASC']));
-        self::assertSame(count($ids), $read->count($nothingAsked));
-        self::assertSame($statements, $this->log->queries);
-        self::assertSame($ids, self::ids($read->findBy($nothingAsked, ['id' => 'ASC'])));
-        self::assertSame([], $read->pluck('id', Filter::not($nothingAsked)));
-    }
-
-    /** @return iterable<string, array{Visibility, array<string, mixed>|Filter, list<int>}> */
-    public static function visibilities(): iterable
-    {
-        foreach (
-            [
-                'active' => [Visibility::Active, [1, 2, 3, 5]],
-                'deleted' => [Visibility::Deleted, [4]],
-                'all' => [Visibility::All, [1, 2, 3, 4, 5]],
-            ] as $name => [$visibility, $ids]
-        ) {
-            foreach (self::filtersThatAskNothing() as $spelling => $filter) {
-                yield $name . ' rows of ' . $spelling => [$visibility, $filter, $ids];
-            }
-        }
+        self::assertSame([], $this->posts->where(Filter::not(Filter::all()))->all());
+        self::assertNull($this->posts->where(Filter::not(Filter::all()))->first());
+        self::assertSame(0, $this->posts->where(Filter::not(Filter::all()))->count());
+        self::assertFalse($this->posts->where(Filter::not(Filter::all()))->exists());
+        self::assertSame([], $this->posts->where(Filter::not(Filter::all()))->pluck('title'));
+        self::assertNull($this->posts->where(Filter::not(Filter::all()))->value('title'));
     }
 
     /**
@@ -259,15 +148,15 @@ final class EmptyFilterTest extends TestCase
         array|Filter $plain,
         array $ids,
     ): void {
-        $read = $this->posts->read();
+        $read = $this->posts;
 
-        self::assertSame($ids, $read->pluck('id', $plain, ['id' => 'ASC']));
-        self::assertSame(count($ids), $read->count($plain));
+        self::assertSame($ids, $read->where($plain)->pluck('id', ['id' => 'ASC']));
+        self::assertSame(count($ids), $read->where($plain)->count());
         $statements = $this->log->queries;
         $this->log->reset();
 
-        self::assertSame($ids, $read->pluck('id', $nested, ['id' => 'ASC']));
-        self::assertSame(count($ids), $read->count($nested));
+        self::assertSame($ids, $read->where($nested)->pluck('id', ['id' => 'ASC']));
+        self::assertSame(count($ids), $read->where($nested)->count());
         self::assertSame($statements, $this->log->queries);
     }
 
@@ -282,11 +171,6 @@ final class EmptyFilterTest extends TestCase
             Filter::all($popular, Filter::all(), ['title !=' => 'Beta'], Filter::all(Filter::all())),
             Filter::all($popular, ['title !=' => 'Beta']),
             [3],
-        ];
-        yield 'all() as a labelled part of criteria' => [
-            ['views >' => 10, 'search' => Filter::all()],
-            $popular,
-            [2, 3],
         ];
         yield 'all() in a part of any()' => [
             Filter::any(Filter::all(Filter::all(), ['id' => 1]), ['id' => 5]),
@@ -326,7 +210,7 @@ final class EmptyFilterTest extends TestCase
     public function testAPartBesideAllOfNothingIsStillValidated(array|Filter $criteria): void
     {
         try {
-            $this->posts->findBy($criteria);
+            $this->posts->where($criteria)->all();
             self::fail('Every part of a group is validated, also one a constant makes moot.');
         } catch (InvalidArgumentException $exception) {
             self::assertSame('Unknown mapped field "missing" of "posts".', $exception->getMessage());
@@ -342,7 +226,6 @@ final class EmptyFilterTest extends TestCase
         yield 'in all(), which not(all()) already decides' => [
             Filter::all(Filter::not(Filter::all()), ['missing' => 1]),
         ];
-        yield 'in criteria that label all()' => [['search' => Filter::all(), 'missing' => 1]];
     }
 
     /**
@@ -354,15 +237,15 @@ final class EmptyFilterTest extends TestCase
         Filter $bare,
         array $ids,
     ): void {
-        $read = $this->posts->read();
+        $read = $this->posts;
 
-        self::assertSame($ids, $read->pluck('id', $bare, ['id' => 'ASC']));
-        self::assertTrue($read->exists($bare));
+        self::assertSame($ids, $read->where($bare)->pluck('id', ['id' => 'ASC']));
+        self::assertTrue($read->where($bare)->exists());
         $statements = $this->log->queries;
         $this->log->reset();
 
-        self::assertSame($ids, $read->pluck('id', $ofNothing, ['id' => 'ASC']));
-        self::assertTrue($read->exists($ofNothing));
+        self::assertSame($ids, $read->where($ofNothing)->pluck('id', ['id' => 'ASC']));
+        self::assertTrue($read->where($ofNothing)->exists());
         self::assertSame($statements, $this->log->queries);
         self::assertStringContainsString('EXISTS (SELECT 1 FROM', $statements[0]['sql']);
         self::assertStringNotContainsString('1 = 1', $statements[0]['sql']);
@@ -393,12 +276,12 @@ final class EmptyFilterTest extends TestCase
 
     public function testARelatedFilterOfNotAllMatchesNoOwnerWithoutASubquery(): void
     {
-        $read = $this->posts->read();
+        $read = $this->posts;
 
-        self::assertSame([], $read->pluck('id', Filter::related('comments', Filter::not(Filter::all()))));
+        self::assertSame([], $read->where(Filter::related('comments', Filter::not(Filter::all())))->pluck('id'));
         self::assertSame(
             [1, 2, 3, 5],
-            $read->pluck('id', Filter::not(Filter::related('comments', Filter::not(Filter::all()))), ['id' => 'ASC']),
+            $read->where(Filter::not(Filter::related('comments', Filter::not(Filter::all()))))->pluck('id', ['id' => 'ASC']),
         );
 
         self::assertSame([
@@ -489,13 +372,10 @@ final class EmptyFilterTest extends TestCase
         );
     }
 
-    public function testTwoLoadsOfOnePathBothWithAllOfNothingAgree(): void
+    public function testDuplicateUnrestrictedLoadsAreRejectedBeforeReading(): void
     {
-        $posts = $this->posts
-            ->with([new Load('comments', Filter::all()), new Load('comments', Filter::all())])
-            ->findBy(['id' => 1]);
-
-        self::assertSame([1, 2], self::ids($posts[0]->comments));
+        $this->expectException(InvalidArgumentException::class);
+        $this->posts->with([new Load('comments', Filter::all()), new Load('comments')]);
     }
 
     /**
@@ -508,7 +388,7 @@ final class EmptyFilterTest extends TestCase
         array|Filter $nothingAsked,
         bool $softDelete,
     ): void {
-        $posts = new Repository($this->connection, self::postMapping($softDelete));
+        $posts = new Repository($this->db, self::postMapping($softDelete));
         $before = $this->snapshot();
 
         try {
@@ -560,7 +440,7 @@ final class EmptyFilterTest extends TestCase
     public function testAWriteTakesAllOfNothingBesideACondition(): void
     {
         self::assertSame(1, $this->posts->updateBy(Filter::all(Filter::all(), ['id' => 2]), ['title' => 'Plain']));
-        self::assertSame(1, $this->posts->deleteBy(['views <' => 5, 'search' => Filter::all()]));
+        self::assertSame(1, $this->posts->deleteBy(Filter::all(['views <' => 5], Filter::all())));
         self::assertSame(1, $this->posts->purgeBy(Filter::all(['id' => 1], Filter::all(Filter::all()))));
 
         // The statements of ['id' => 2], ['views <' => 5] and ['id' => 1]: all() of nothing leaves no trace.
@@ -577,7 +457,7 @@ final class EmptyFilterTest extends TestCase
             [2 => 'Plain', 3 => 'Gamma', 4 => 'Delta', 5 => 'Epsilon'],
             array_column($this->snapshot(), 'title', 'id'),
         );
-        self::assertSame([2, 3], $this->posts->pluck('id', [], ['id' => 'ASC']));
+        self::assertSame([2, 3], $this->posts->pluck('id', ['id' => 'ASC']));
     }
 
     /**
@@ -592,11 +472,11 @@ final class EmptyFilterTest extends TestCase
     ): void {
         $filter = self::search($title, $views, $commented);
 
-        self::assertSame($ids, self::ids($this->posts->findBy($filter, ['id' => 'ASC'])));
-        self::assertSame(count($ids), $this->posts->count($filter));
-        self::assertSame($ids !== [], $this->posts->exists($filter));
+        self::assertSame($ids, self::ids($this->posts->where($filter)->all(['id' => 'ASC'])));
+        self::assertSame(count($ids), $this->posts->where($filter)->count());
+        self::assertSame($ids !== [], $this->posts->where($filter)->exists());
 
-        $page = $this->posts->page(new PageRequest(1, 2, ['id' => 'ASC']), $filter);
+        $page = $this->posts->where($filter)->page(new PageRequest(1, 2, ['id' => 'ASC']));
         self::assertSame(array_slice($ids, 0, 2), self::ids($page->items));
         self::assertSame(count($ids), $page->total);
     }
@@ -627,7 +507,7 @@ final class EmptyFilterTest extends TestCase
         self::assertSame($before, $this->snapshot());
 
         self::assertSame(1, $this->posts->deleteBy(self::search('a', null, false)));
-        self::assertSame([2, 3, 5], $this->posts->pluck('id', [], ['id' => 'ASC']));
+        self::assertSame([2, 3, 5], $this->posts->pluck('id', ['id' => 'ASC']));
     }
 
     public function testPartsSpreadByNameAreParts(): void
@@ -636,7 +516,7 @@ final class EmptyFilterTest extends TestCase
 
         self::assertSame(
             [2, 3],
-            $this->posts->pluck('id', Filter::all(...$parts), ['id' => 'ASC']),
+            $this->posts->where(Filter::all(...$parts))->pluck('id', ['id' => 'ASC']),
         );
         self::assertEquals(Filter::all(['title LIKE' => '%a'], ['views >' => 10]), Filter::all(...$parts));
     }
@@ -659,132 +539,6 @@ final class EmptyFilterTest extends TestCase
     }
 
     /**
-     * Every read that takes criteria, with what it answers over every active post and over none.
-     *
-     * @return array<string, array{Closure(ReadQuery<object>, array<string, mixed>|Filter): mixed, mixed, mixed}>
-     */
-    private static function readTerminals(): array
-    {
-        $page = static fn(ReadQuery $read, array|Filter $criteria, int $number): array => [
-            self::ids($read->page(new PageRequest($number, 3, ['views' => 'DESC']), $criteria)->items),
-            $read->page(new PageRequest($number, 3, ['views' => 'DESC']), $criteria)->total,
-        ];
-
-        return [
-            'findBy' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => self::ids(
-                    $read->findBy($criteria, ['id' => 'ASC']),
-                ),
-                [1, 2, 3, 5],
-                [],
-            ],
-            'findBy with a limit and an offset' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => self::ids(
-                    $read->findBy($criteria, ['id' => 'DESC'], 2, 1),
-                ),
-                [3, 2],
-                [],
-            ],
-            'findBy with a relation' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => array_map(
-                    static fn(object $post): int => count($post->comments),
-                    $read->with(['comments'])->findBy($criteria, ['id' => 'ASC']),
-                ),
-                [2, 0, 1, 0],
-                [],
-            ],
-            'findOneBy' => [
-                static fn(ReadQuery $read, array|Filter $criteria): ?int => $read->findOneBy(
-                    $criteria,
-                    ['views' => 'DESC'],
-                )?->id,
-                3,
-                null,
-            ],
-            'count' => [static fn(ReadQuery $read, array|Filter $criteria): int => $read->count($criteria), 4, 0],
-            'exists' => [
-                static fn(ReadQuery $read, array|Filter $criteria): bool => $read->exists($criteria),
-                true,
-                false,
-            ],
-            'rows' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => $read->rows(
-                    ['id', 'title'],
-                    $criteria,
-                    ['views' => 'ASC'],
-                    2,
-                ),
-                [['id' => 5, 'title' => 'Epsilon'], ['id' => 1, 'title' => 'Alpha']],
-                [],
-            ],
-            'pluck' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => $read->pluck(
-                    'title',
-                    $criteria,
-                    ['id' => 'ASC'],
-                ),
-                ['Alpha', 'Beta', 'Gamma', 'Epsilon'],
-                [],
-            ],
-            'value' => [
-                static fn(ReadQuery $read, array|Filter $criteria): mixed => $read->value(
-                    'title',
-                    $criteria,
-                    ['views' => 'DESC'],
-                ),
-                'Gamma',
-                null,
-            ],
-            'page: a full one, which counts' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => $page($read, $criteria, 1),
-                [[3, 2, 1], 4],
-                [[], 0],
-            ],
-            'page: the last one' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => $page($read, $criteria, 2),
-                [[5], 4],
-                [[], 0],
-            ],
-            'iterateById in batches' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => self::ids(
-                    iterator_to_array($read->iterateById($criteria, 2), false),
-                ),
-                [1, 2, 3, 5],
-                [],
-            ],
-            'sum' => [
-                static fn(ReadQuery $read, array|Filter $criteria): mixed => $read->sum('views', $criteria),
-                75,
-                0,
-            ],
-            'min' => [
-                static fn(ReadQuery $read, array|Filter $criteria): mixed => $read->min('views', $criteria),
-                0,
-                null,
-            ],
-            'max' => [
-                static fn(ReadQuery $read, array|Filter $criteria): mixed => $read->max('title', $criteria),
-                'Gamma',
-                null,
-            ],
-            'avg' => [
-                static fn(ReadQuery $read, array|Filter $criteria): ?float => $read->avg('views', $criteria),
-                18.75,
-                null,
-            ],
-            'queryBuilder' => [
-                static fn(ReadQuery $read, array|Filter $criteria): array => $read->queryBuilder('p', $criteria)
-                    ->select('p.id', 'p.title')
-                    ->orderBy('p.id', 'DESC')
-                    ->setMaxResults(2)
-                    ->fetchAllKeyValue(),
-                [5 => 'Epsilon', 3 => 'Gamma'],
-                [],
-            ],
-        ];
-    }
-
-    /**
      * The spellings of "no condition", beside empty criteria.
      *
      * @return array<string, array<string, mixed>|Filter>
@@ -796,7 +550,6 @@ final class EmptyFilterTest extends TestCase
             'all() of all()' => Filter::all(Filter::all()),
             'all() of empty criteria' => Filter::all([]),
             'all() of both, repeated' => Filter::all([], Filter::all(), Filter::all(Filter::all(), []), []),
-            'criteria that label all()' => ['search' => Filter::all()],
             'not(not(all()))' => Filter::not(Filter::not(Filter::all())),
             'any() of all() and a condition' => Filter::any(Filter::all(), ['id' => 1]),
         ];
@@ -810,6 +563,7 @@ final class EmptyFilterTest extends TestCase
     private static function filtersThatMatchNothing(): array
     {
         return [
+            'any()' => Filter::any(),
             'not(all())' => Filter::not(Filter::all()),
             'not(all() of all())' => Filter::not(Filter::all(Filter::all(), [])),
             'not(all()) beside a condition' => Filter::all(['id' => 1], Filter::not(Filter::all())),

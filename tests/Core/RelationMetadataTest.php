@@ -11,6 +11,7 @@ use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
 use Solo\Repository\Mapping;
 use Solo\Repository\Relations\BelongsTo;
@@ -74,8 +75,8 @@ final class RelationMetadataTest extends TestCase
 
         $posts->links('tags')->attach(1, [1, 2]);
         self::assertCount(2, $posts->with(['tags'])->find(1)->tags);
-        self::assertCount(2, $posts->with(['tags'])->findBy()[0]->tags);
-        self::assertTrue($posts->read()->exists(Filter::related('tags', ['id' => 2])));
+        self::assertCount(2, $posts->with(['tags'])->all()[0]->tags);
+        self::assertTrue($posts->where(Filter::related('tags', ['id' => 2]))->exists());
         self::assertSame(1, $calls);
     }
 
@@ -85,7 +86,7 @@ final class RelationMetadataTest extends TestCase
         $posts = $this->postsWithTags(null, $calls);
 
         $posts->links('tags')->attach(1, [2]);
-        self::assertTrue($posts->read()->exists(Filter::related('tags', ['id' => 2])));
+        self::assertTrue($posts->where(Filter::related('tags', ['id' => 2]))->exists());
 
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage('Relation "tags" has no assign callback to load into.');
@@ -105,7 +106,7 @@ final class RelationMetadataTest extends TestCase
             'owners',
             ['id' => Types::INTEGER],
             static fn (array $row): object => (object) $row,
-            translations: new Translations('owner_translations', 'owner_id', ['target_id' => Types::STRING], 'en'),
+            translations: new Translations('owner_translations', 'owner_id', ['target_id'], 'en'),
             relations: ['target' => $relation],
         );
     }
@@ -117,10 +118,9 @@ final class RelationMetadataTest extends TestCase
             'targets',
             ['id' => $primaryType],
             static fn (array $row): object => (object) $row,
-            generatedId: false,
         );
         $relation = new BelongsTo(
-            static fn (): Mapping => $target,
+            $target,
             'target_id',
             static fn (object $entity, mixed $related): object => $entity,
         );
@@ -152,7 +152,7 @@ final class RelationMetadataTest extends TestCase
             'targets',
             ['id' => Types::INTEGER],
             static fn (array $row): object => (object) $row,
-            translations: new Translations('target_translations', 'target_id', ['owner_id' => Types::STRING], 'en'),
+            translations: new Translations('target_translations', 'target_id', ['owner_id'], 'en'),
         );
         $relation = new $class(
             static fn (): Mapping => $target,
@@ -192,7 +192,7 @@ final class RelationMetadataTest extends TestCase
         $mapping = new Mapping('items', ['id' => Types::INTEGER], static fn (array $row): object => (object) $row);
         yield 'object' => [new \stdClass()];
         yield 'repository' => [
-            new Repository(DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true]), $mapping),
+            new Repository(Database::connect(['driver' => 'sqlite', 'memory' => true]), $mapping),
         ];
     }
 
@@ -315,7 +315,7 @@ final class RelationMetadataTest extends TestCase
         $connection->executeStatement('INSERT INTO posts (id) VALUES (1)');
         $connection->executeStatement('INSERT INTO tags (id) VALUES (1), (2)');
 
-        return new Repository($connection, new Mapping(
+        return new Repository(Database::fromDbal($connection), new Mapping(
             'posts',
             ['id' => Types::INTEGER],
             static fn (array $row): object => (object) $row,

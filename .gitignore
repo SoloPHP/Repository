@@ -3,6 +3,7 @@
 .phpunit.result.cache
 /.phpunit.cache/
 /coverage/
+/dist/*.zip
 /coverage.xml
 /.php-cs-fixer.cache
 composer.lock

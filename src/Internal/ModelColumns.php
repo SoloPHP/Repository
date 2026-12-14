@@ -13,6 +13,7 @@ use InvalidArgumentException;
 use ReflectionClass;
 use ReflectionEnum;
 use ReflectionNamedType;
+use Solo\Repository\Type;
 
 /**
  * The columns of a model's constructor: each parameter is the column of the same name, typed by
@@ -44,10 +45,10 @@ final class ModelColumns
      *
      * @template M of object
      * @param class-string<M> $model
-     * @param array<string, string> $types DBAL types of the columns whose PHP type implies another.
+     * @param array<string, Type|string> $types DBAL types of the columns whose PHP type implies another.
      * @param array<mixed> $except Parameters without a column, which keep their defaults.
-     * @param array<string, mixed> $translated Translated fields: not columns, and NULL without a translation.
-     * @return array{array<string, string>, Closure(array<string, mixed>): M}
+     * @param array<string, string> $translated Translated fields: not columns, and NULL without a translation.
+     * @return array{array<string, Type|string>, Closure(array<string, mixed>): M}
      */
     public static function of(string $model, array $types, array $except, array $translated): array
     {

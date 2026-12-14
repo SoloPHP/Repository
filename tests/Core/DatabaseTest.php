@@ -11,15 +11,15 @@ use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
-use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Platforms\SQLServerPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use Doctrine\DBAL\Types\Types;
 use Doctrine\Deprecations\Deprecation;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
-use Solo\Repository\Internal\Database;
 use Solo\Repository\Internal\Dialect;
 use Solo\Repository\Mapping;
 use Solo\Repository\Relations\BelongsToMany;
@@ -30,6 +30,16 @@ use Solo\Repository\Visibility;
 
 final class DatabaseTest extends TestCase
 {
+    public function testDerivedQueriesAndTranslationStoreReuseTheResolvedMapping(): void
+    {
+        $connection = $this->createMock(Connection::class);
+        $connection->expects(self::once())->method('getConfiguration')->willReturn(new Configuration());
+        $repository = new Repository(Database::fromDbal($connection), $this->productMapping());
+        $filtered = $repository->where(['id >' => 1])->where(['id <' => 5]);
+        $filtered->withLocale('en')->withVisibility(Visibility::All)->with(['tags'])->forUpdate();
+        $repository->translations();
+    }
+
     public function testRepositoriesQueriesAndWriteHelpersDoNotConnectBeforeSql(): void
     {
         $counter = new ConnectCounter();
@@ -37,8 +47,9 @@ final class DatabaseTest extends TestCase
             ['driver' => 'pdo_sqlite', 'memory' => true],
             (new Configuration())->setMiddlewares([$counter]),
         );
-        $repository = new Repository($connection, $this->productMapping());
+        $repository = new Repository(Database::fromDbal($connection), $this->productMapping());
 
+        self::assertSame([], $repository->findMany([]));
         $query = $repository->with(['tags'])->withLocale('uk', 'en')->withVisibility(Visibility::All);
         $repository->links('tags');
         $repository->translations();
@@ -67,7 +78,7 @@ final class DatabaseTest extends TestCase
         ?Dialect $dialect,
         int $limit,
     ): void {
-        $database = new Database($this->connection($platform));
+        $database = Database::fromDbal($this->connection($platform))->sql;
 
         self::assertSame($dialect, $database->dialect());
         self::assertSame($limit, $database->parameterLimit());
@@ -87,7 +98,7 @@ final class DatabaseTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $connection->method('getDatabasePlatform')->willReturn(new SQLitePlatform());
         $connection->expects(self::once())->method('getServerVersion')->willReturn($version);
-        $database = new Database($connection);
+        $database = Database::fromDbal($connection)->sql;
 
         self::assertSame(Dialect::SQLite, $database->dialect());
         self::assertSame($limit, $database->parameterLimit());
@@ -99,12 +110,12 @@ final class DatabaseTest extends TestCase
         $connection = $this->createMock(Connection::class);
         $connection->expects(self::never())->method('getDatabasePlatform');
 
-        self::assertSame(1000, (new Database($connection, 1000))->parameterLimit());
+        self::assertSame(1000, Database::fromDbal($connection, 1000)->sql->parameterLimit());
     }
 
     public function testInternalKeyListsAreCappedWithinTheParameterBudget(): void
     {
-        $database = new Database($this->connection(new PostgreSQLPlatform()));
+        $database = Database::fromDbal($this->connection(new PostgreSQLPlatform()))->sql;
 
         // Longer IN lists can make MySQL abandon range access and scan, or lock, every row.
         self::assertSame(65535, $database->batchSize());
@@ -117,12 +128,12 @@ final class DatabaseTest extends TestCase
     {
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('The parameter limit must be positive.');
-        new Database($this->createStub(Connection::class), 0);
+        Database::fromDbal($this->createStub(Connection::class), 0);
     }
 
     public function testIdentifiersAreQuotedAsSingleNames(): void
     {
-        $database = new Database($this->connection(new PostgreSQLPlatform()));
+        $database = Database::fromDbal($this->connection(new PostgreSQLPlatform()))->sql;
 
         self::assertSame('"order"', $database->quote('order'));
         self::assertSame('"br_base"."select"', $database->qualified('br_base', 'select'));
@@ -145,7 +156,7 @@ final class DatabaseTest extends TestCase
         AbstractPlatform $platform,
         string $clause,
     ): void {
-        self::assertSame($clause, (new Database($this->connection($platform)))->likeEscape());
+        self::assertSame($clause, Database::fromDbal($this->connection($platform))->sql->likeEscape());
     }
 
     public function testReadsAndWritesUseNoDeprecatedDbalApi(): void
@@ -164,12 +175,11 @@ final class DatabaseTest extends TestCase
 
         Deprecation::enableTrackingDeprecations();
         try {
-            $repository = new Repository($connection, $this->productMapping());
-            $id = $repository->insertGetId([]);
+            $repository = new Repository(Database::fromDbal($connection), $this->productMapping());
+            $id = $repository->insertAndGetId([]);
             $repository->translations()->save($id, 'en', ['name' => 'Chair']);
             $repository->links('tags')->sync($id, [1, 2]);
-            $repository->with(['tags'])->withLocale('uk', 'en')->findBy(
-                Filter::related('tags', ['id IN' => [1, 2]]),
+            $repository->with(['tags'])->withLocale('uk', 'en')->where(Filter::related('tags', ['id IN' => [1, 2]]))->all(
                 ['name' => 'ASC'],
             );
             $repository->delete($id);
@@ -197,7 +207,7 @@ final class DatabaseTest extends TestCase
             'products',
             ['id' => Types::INTEGER],
             static fn (array $row): object => (object) $row,
-            translations: new Translations('product_translations', 'product_id', ['name' => Types::STRING], 'en'),
+            translations: new Translations('product_translations', 'product_id', ['name'], 'en'),
             relations: ['tags' => new BelongsToMany(
                 static fn (): Mapping => $tags,
                 'product_tag',

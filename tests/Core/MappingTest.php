@@ -30,7 +30,6 @@ final class MappingTest extends TestCase
             columns: ['product_id' => Types::GUID, 'deleted_at' => Types::DATETIME_IMMUTABLE],
             hydrate: [MappingHydrator::class, 'hydrate'],
             primaryKey: 'product_id',
-            generatedId: false,
             softDeleteColumn: 'deleted_at',
         );
 
@@ -41,6 +40,16 @@ final class MappingTest extends TestCase
         self::assertSame(Types::GUID, $mapping->columnType('product_id'));
         self::assertInstanceOf(Closure::class, $mapping->hydrate);
         self::assertSame('product-1', ($mapping->hydrate)(['product_id' => 'product-1'])->product_id);
+    }
+
+    public function testOnlyIntegerKeysDefaultToGeneratedIds(): void
+    {
+        foreach ([Types::SMALLINT, Types::INTEGER, Types::BIGINT] as $type) {
+            self::assertTrue((new Mapping('items', ['id' => $type]))->generatedId);
+        }
+        foreach ([Types::STRING, Types::ASCII_STRING, Types::GUID] as $type) {
+            self::assertFalse((new Mapping('items', ['id' => $type]))->generatedId);
+        }
     }
 
     #[DataProvider('invalidMetadata')]
@@ -66,7 +75,7 @@ final class MappingTest extends TestCase
         yield 'missing primary key' => [['columns' => ['name' => Types::STRING]]];
         yield 'invalid primary key name' => [['primaryKey' => 'id DESC']];
         yield 'unsupported primary key type' => [['columns' => ['id' => Types::JSON], 'generatedId' => false]];
-        yield 'generated string primary key' => [['columns' => ['id' => Types::STRING]]];
+        yield 'generated string primary key' => [['columns' => ['id' => Types::STRING], 'generatedId' => true]];
         yield 'unknown soft-delete column' => [['softDeleteColumn' => 'deleted_at']];
         yield 'invalid soft-delete identifier' => [['softDeleteColumn' => 'deleted.at']];
         yield 'non-datetime soft-delete column' => [[
@@ -190,7 +199,7 @@ final class MappingTest extends TestCase
     {
         $mapper = SqliteRowMapper::for($this->mapping(['id' => $type], false));
 
-        self::assertSame($expected, $mapper->id($id));
+        self::assertSame($expected, $mapper->key()->normalize($id));
     }
 
     public static function validIds(): iterable
@@ -216,7 +225,7 @@ final class MappingTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
 
-        $mapper->id($id);
+        $mapper->key()->normalize($id);
     }
 
     public static function invalidIds(): iterable

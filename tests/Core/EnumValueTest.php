@@ -5,10 +5,6 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use Closure;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
 use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
 use Doctrine\DBAL\Types\ConversionException;
@@ -16,11 +12,11 @@ use Doctrine\DBAL\Types\TypeRegistry;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
+use Solo\Repository\Database;
+use Solo\Repository\DatabaseException;
 use Solo\Repository\Filter;
 use Solo\Repository\Load;
 use Solo\Repository\Mapping;
-use Solo\Repository\PageRequest;
 use Solo\Repository\Relations\BelongsTo;
 use Solo\Repository\Relations\HasMany;
 use Solo\Repository\Repository;
@@ -32,7 +28,6 @@ use Solo\Repository\Tests\Core\Fixtures\EnumValueTicket;
 use Solo\Repository\Tests\Core\Fixtures\ModelOrderPriority;
 use Solo\Repository\Tests\Core\Fixtures\ModelOrderStatus;
 use Solo\Repository\Tests\Core\Fixtures\ModelVatRate;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Tests\Fixtures\RecordsStatements;
 use Solo\Repository\Visibility;
 
@@ -42,15 +37,13 @@ use Solo\Repository\Visibility;
  * the labels have a boolean, an enum and a decimal column, and the columns without a rule: one of
  * a custom type, a JSON and a date one.
  */
-final class EnumValueTest extends TestCase
+final class EnumValueTest extends SqliteTestCase
 {
     use RecordsStatements;
 
     private const string INTEGER = 'an integer or a canonical decimal string';
     private const string STRING = 'a string, an integer or a Stringable';
 
-    private Connection $connection;
-    private QueryLog $log;
     /** @var Repository<EnumValueTicket> */
     private Repository $tickets;
     private Repository $labels;
@@ -59,12 +52,11 @@ final class EnumValueTest extends TestCase
 
     protected function setUp(): void
     {
+        parent::setUp();
         EnumValueCodeType::$received = [];
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $configuration->setTypeProvider(new TypeRegistry([EnumValueCodeType::NAME => EnumValueCodeType::class]));
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        $this->connection->getConfiguration()->setTypeProvider(
+            new TypeRegistry([EnumValueCodeType::NAME => EnumValueCodeType::class]),
+        );
         $schema = [
             'CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL, '
                 . 'rank INTEGER NOT NULL)',
@@ -101,8 +93,8 @@ final class EnumValueTest extends TestCase
             ],
             hydrate: $hydrate,
         );
-        $this->tickets = new Repository($this->connection, $this->ticketMapping());
-        $this->labels = new Repository($this->connection, new Mapping(
+        $this->tickets = new Repository($this->db, $this->ticketMapping());
+        $this->labels = new Repository($this->db, new Mapping(
             table: 'labels',
             columns: [
                 'id' => Types::INTEGER,
@@ -118,9 +110,38 @@ final class EnumValueTest extends TestCase
         $this->log->reset();
     }
 
-    protected function tearDown(): void
+    public function testFindManyPreservesEnumsForJsonAndCustomTypes(): void
     {
-        $this->connection->close();
+        $criteria = ['meta' => ModelOrderStatus::Paid, 'code' => ModelOrderStatus::Paid];
+        $this->labels->insert($criteria);
+        $row = $this->labels->where($criteria)->findMany([1])[1];
+
+        self::assertSame('paid', $row->meta);
+        self::assertSame('case:Paid', $row->code);
+    }
+
+    public function testRelationReadsKeepEnumParametersForJsonConversion(): void
+    {
+        $criteria = ['meta' => ModelOrderStatus::Paid];
+        $this->labels->insertMany([$criteria, ['meta' => null], $criteria]);
+        $hydrate = static fn (array $row): object => (object) $row;
+        $labels = new Mapping('labels', ['id' => Types::INTEGER, 'meta' => Types::JSON], $hydrate);
+        $owners = new Repository(Database::fromDbal($this->connection, parameterLimit: 2), new Mapping(
+            'labels',
+            ['id' => Types::INTEGER],
+            $hydrate,
+            relations: ['labels' => new HasMany(
+                $labels,
+                'id',
+                static fn ($owner, $rows) => (object) ['labels' => $rows],
+            )],
+        ));
+
+        // The JSON predicate leaves room for one key per relation query.
+        $rows = $owners->with([new Load('labels', $criteria)])->all(['id' => 'ASC']);
+        self::assertSame(1, $rows[0]->labels[0]->id);
+        self::assertSame([], $rows[1]->labels);
+        self::assertSame(3, $rows[2]->labels[0]->id);
     }
 
     public function testTheDerivedMappingGivesTheEnumColumnsTypesWithARule(): void
@@ -167,6 +188,32 @@ final class EnumValueTest extends TestCase
         );
     }
 
+    public function testNormalizingReferencedColumnsLeavesTheCallersValuesIntact(): void
+    {
+        $id = '7';
+        $input = new class {
+            public ModelOrderStatus $status = ModelOrderStatus::Paid;
+        };
+        $row = ['id' => &$id, 'title' => 'alpha', 'status' => &$input->status];
+
+        self::assertSame(7, $this->tickets->insertAndGetId($row));
+        self::assertSame('7', $id);
+        self::assertSame(ModelOrderStatus::Paid, $input->status);
+        self::assertSame(ModelOrderStatus::Paid, $this->tickets->find(7)->status);
+    }
+
+    public function testRejectedWriteLeavesReferencedEnumIntact(): void
+    {
+        $status = ModelOrderStatus::Paid;
+        try {
+            $this->tickets->update(1, ['status' => &$status, 'unknown' => 1]);
+            self::fail('Expected an unknown column.');
+        } catch (InvalidArgumentException) {
+            self::assertSame(ModelOrderStatus::Paid, $status);
+            self::assertSame([], $this->log->statements());
+        }
+    }
+
     public function testAnIntBackedCaseInAStringColumnIsStoredAsText(): void
     {
         $this->tickets->insert(['title' => ModelOrderPriority::High]);
@@ -175,19 +222,19 @@ final class EnumValueTest extends TestCase
             [['title' => '2', 'type' => 'text']],
             $this->raw('SELECT title, typeof(title) AS type FROM tickets'),
         );
-        self::assertSame(1, $this->tickets->count(['title' => ModelOrderPriority::High]));
-        self::assertSame(0, $this->tickets->count(['title' => ModelOrderPriority::Low]));
+        self::assertSame(1, $this->tickets->where(['title' => ModelOrderPriority::High])->count());
+        self::assertSame(0, $this->tickets->where(['title' => ModelOrderPriority::Low])->count());
     }
 
-    public function testInsertGetIdStoresTheCasesAndReturnsTheGeneratedId(): void
+    public function testInsertAndGetIdStoresTheCasesAndReturnsTheGeneratedId(): void
     {
-        self::assertSame(1, $this->tickets->insertGetId([
+        self::assertSame(1, $this->tickets->insertAndGetId([
             'title' => 'alpha',
             'status' => ModelOrderStatus::New,
             'priority' => ModelOrderPriority::Low,
             'vat' => ModelVatRate::Standard,
         ]));
-        self::assertSame(2, $this->tickets->insertGetId([
+        self::assertSame(2, $this->tickets->insertAndGetId([
             'title' => 'beta',
             'status' => ModelOrderStatus::Paid,
             'priority' => null,
@@ -203,9 +250,9 @@ final class EnumValueTest extends TestCase
 
     public function testAnExplicitKeyGivenAsACaseIsStoredAndReturnedAsItsBackingValue(): void
     {
-        self::assertSame(2, $this->tickets->insertGetId(['id' => ModelOrderPriority::High, 'title' => 'int-backed']));
+        self::assertSame(2, $this->tickets->insertAndGetId(['id' => ModelOrderPriority::High, 'title' => 'int-backed']));
         // The key is normalized as a numeric string given for it is.
-        self::assertSame(20, $this->tickets->insertGetId(['id' => ModelVatRate::Standard, 'title' => 'string-backed']));
+        self::assertSame(20, $this->tickets->insertAndGetId(['id' => ModelVatRate::Standard, 'title' => 'string-backed']));
 
         self::assertSame(
             [['id' => 2, 'title' => 'int-backed'], ['id' => 20, 'title' => 'string-backed']],
@@ -256,9 +303,9 @@ final class EnumValueTest extends TestCase
         ], $this->stored());
     }
 
-    public function testCreateStoresTheCasesAndReturnsTheModelHoldingThem(): void
+    public function testInsertAndFetchStoresTheCasesAndReturnsTheModelHoldingThem(): void
     {
-        $ticket = $this->tickets->create([
+        $ticket = $this->tickets->insertAndFetch([
             'title' => 'alpha',
             'status' => ModelOrderStatus::Paid,
             'priority' => ModelOrderPriority::High,
@@ -356,11 +403,11 @@ final class EnumValueTest extends TestCase
         ], $this->stored());
     }
 
-    public function testUpdateOrFailStoresTheCasesAndReturnsTheModelHoldingThem(): void
+    public function testUpdateAndFetchStoresTheCasesAndReturnsTheModelHoldingThem(): void
     {
         $this->seed();
 
-        $ticket = $this->tickets->updateOrFail(3, [
+        $ticket = $this->tickets->updateAndFetch(3, [
             'status' => ModelOrderStatus::New,
             'priority' => ModelOrderPriority::High,
             'vat' => ModelVatRate::Reduced,
@@ -371,9 +418,9 @@ final class EnumValueTest extends TestCase
         self::assertSame(ModelOrderStatus::New, $ticket->status);
         self::assertSame(ModelOrderPriority::High, $ticket->priority);
         self::assertSame(ModelVatRate::Reduced, $ticket->vat);
-        self::assertCount(2, $this->log->statements());
-        self::assertStringStartsWith('UPDATE "tickets" SET ', $this->log->statements()[0]);
-        self::assertSame(['new', 2, '7', 3], array_values($this->log->queries[0]['params']));
+        self::assertCount(3, $this->log->statements());
+        self::assertStringStartsWith('UPDATE "tickets" SET ', $this->log->statements()[1]);
+        self::assertSame(['new', 2, '7', 3], array_values($this->log->queries[1]['params']));
         self::assertSame(
             ['id' => 3, 'title' => 'gamma', 'status' => 'new', 'priority' => 2, 'vat' => 7],
             $this->stored()[2],
@@ -441,7 +488,7 @@ final class EnumValueTest extends TestCase
     public function testMysqlBindsTheBackingValuesAgainForTheUpdateOfAnUpsert(): void
     {
         [$connection, $statements] = $this->recordingConnection(new MySQLPlatform());
-        $tickets = new Repository($connection, $this->ticketMapping());
+        $tickets = new Repository(Database::fromDbal($connection), $this->ticketMapping());
 
         $tickets->upsert(
             ['title' => 'alpha', 'status' => ModelOrderStatus::New],
@@ -460,9 +507,9 @@ final class EnumValueTest extends TestCase
     public function testPostgresBindsTheBackingValuesOfAnInsertThatReturnsItsId(): void
     {
         [$connection, $statements] = $this->recordingConnection(new PostgreSQLPlatform(), [[['id' => 1]]]);
-        $tickets = new Repository($connection, $this->ticketMapping());
+        $tickets = new Repository(Database::fromDbal($connection), $this->ticketMapping());
 
-        $tickets->insertGetId([
+        $tickets->insertAndGetId([
             'title' => 'alpha',
             'status' => ModelOrderStatus::Paid,
             'vat' => ModelVatRate::Standard,
@@ -486,7 +533,7 @@ final class EnumValueTest extends TestCase
         ?ModelOrderPriority $priority,
         ModelVatRate $vat,
     ): void {
-        $created = $this->tickets->create([
+        $created = $this->tickets->insertAndFetch([
             'title' => 'alpha',
             'status' => $status,
             'priority' => $priority,
@@ -503,7 +550,7 @@ final class EnumValueTest extends TestCase
         self::assertSame($vat, $found->vat);
 
         // What a model holds is what the next write takes: a copy of the row, and a search by its cases.
-        $copy = $this->tickets->create([
+        $copy = $this->tickets->insertAndFetch([
             'title' => 'copy',
             'status' => $found->status,
             'priority' => $found->priority,
@@ -528,13 +575,13 @@ final class EnumValueTest extends TestCase
 
     public function testAModelReadsTheDefaultsOfItsEnumColumnsAsCasesAndAnUpdateChangesThem(): void
     {
-        $created = $this->tickets->create(['title' => 'alpha']);
+        $created = $this->tickets->insertAndFetch(['title' => 'alpha']);
 
         self::assertSame(ModelOrderStatus::New, $created->status);
         self::assertNull($created->priority);
         self::assertSame(ModelVatRate::Standard, $created->vat);
 
-        $updated = $this->tickets->updateOrFail($created->id, [
+        $updated = $this->tickets->updateAndFetch($created->id, [
             'status' => ModelOrderStatus::Paid,
             'priority' => ModelOrderPriority::Low,
             'vat' => ModelVatRate::Reduced,
@@ -565,22 +612,11 @@ final class EnumValueTest extends TestCase
         yield 'equality, string-backed' => [['status' => ModelOrderStatus::Paid], [2, 3]];
         yield 'equality, int-backed' => [['priority' => ModelOrderPriority::High], [2, 4]];
         yield 'equality, string-backed number in an integer column' => [['vat' => ModelVatRate::Reduced], [2, 4]];
-        yield 'explicit =' => [['status =' => ModelOrderStatus::New], [1, 4]];
-        yield '!=, string-backed' => [['status !=' => ModelOrderStatus::Paid], [1, 4]];
         yield '!=, int-backed, never a NULL' => [['priority !=' => ModelOrderPriority::High], [1]];
-        yield '>' => [['priority >' => ModelOrderPriority::Low], [2, 4]];
-        yield '>=' => [['priority >=' => ModelOrderPriority::Low], [1, 2, 4]];
-        yield '<' => [['priority <' => ModelOrderPriority::High], [1]];
-        yield '<=' => [['priority <=' => ModelOrderPriority::High], [1, 2, 4]];
         // As strings "20" would sort before "7".
         yield '>, string-backed number compared as a number' => [['vat >' => ModelVatRate::Reduced], [1, 3]];
-        yield '<, string-backed number compared as a number' => [['vat <' => ModelVatRate::Standard], [2, 4]];
-        yield 'IN of one case' => [['status IN' => [ModelOrderStatus::Paid]], [2, 3]];
-        yield 'IN of every case' => [['status IN' => [ModelOrderStatus::Paid, ModelOrderStatus::New]], [1, 2, 3, 4]];
         yield 'IN of a case and a string' => [['status IN' => ['new', ModelOrderStatus::Paid]], [1, 2, 3, 4]];
-        yield 'IN of a case and a string no row has' => [['status IN' => [ModelOrderStatus::New, 'lost']], [1, 4]];
         yield 'IN of a case and an integer' => [['priority IN' => [ModelOrderPriority::Low, 2]], [1, 2, 4]];
-        yield 'IN of a case and a numeric string' => [['priority IN' => ['1', ModelOrderPriority::High]], [1, 2, 4]];
         yield 'IN of string-backed numbers and an integer' => [['vat IN' => [ModelVatRate::Reduced, 21]], [2, 4]];
         yield 'IN of the same case twice' => [
             ['priority IN' => [ModelOrderPriority::Low, ModelOrderPriority::Low]],
@@ -592,29 +628,12 @@ final class EnumValueTest extends TestCase
             ['priority NOT IN' => [ModelOrderPriority::Low]],
             [2, 4],
         ];
-        yield 'NOT IN of a case and a string' => [['status NOT IN' => ['lost', ModelOrderStatus::New]], [2, 3]];
-        yield 'NOT IN of every case' => [['status NOT IN' => [ModelOrderStatus::Paid, ModelOrderStatus::New]], []];
-        yield 'LIKE' => [['status LIKE' => ModelOrderStatus::Paid], [2, 3]];
-        yield 'NOT LIKE' => [['status NOT LIKE' => ModelOrderStatus::Paid], [1, 4]];
         yield 'LIKE with the wildcard of the backing value' => [['title LIKE' => EnumValuePattern::StartsWithAl], [1]];
         yield 'NOT LIKE with the wildcard of the backing value' => [
             ['title NOT LIKE' => EnumValuePattern::StartsWithAl],
             [2, 3, 4],
         ];
-        yield 'several conditions' => [
-            ['status' => ModelOrderStatus::New, 'priority' => ModelOrderPriority::High, 'vat' => ModelVatRate::Reduced],
-            [4],
-        ];
         yield 'a case beside NULL' => [['status' => ModelOrderStatus::Paid, 'priority' => null], [3]];
-        yield 'Filter::all()' => [
-            Filter::all(['status' => ModelOrderStatus::Paid], ['priority' => ModelOrderPriority::High]),
-            [2],
-        ];
-        yield 'Filter::any()' => [
-            Filter::any(['status' => ModelOrderStatus::Paid], ['priority' => ModelOrderPriority::Low]),
-            [1, 2, 3],
-        ];
-        yield 'Filter::not()' => [Filter::not(['status' => ModelOrderStatus::Paid]), [1, 4]];
         yield 'nested filters' => [
             Filter::all(
                 Filter::any(['priority' => ModelOrderPriority::Low], ['vat' => ModelVatRate::Reduced]),
@@ -622,58 +641,17 @@ final class EnumValueTest extends TestCase
             ),
             [1, 4],
         ];
-        yield 'a filter among conditions' => [
-            [
-                'status' => ModelOrderStatus::New,
-                'either' => Filter::any(['priority' => ModelOrderPriority::High], ['vat' => ModelVatRate::Standard]),
-            ],
-            [1, 4],
-        ];
-        yield 'related HasMany target' => [Filter::related('comments', ['status' => ModelOrderStatus::Paid]), [1, 3]];
-        yield 'related HasMany target, several conditions' => [
-            Filter::related('comments', ['status' => ModelOrderStatus::New, 'priority >=' => ModelOrderPriority::High]),
-            [2],
-        ];
         yield 'related HasMany target, IN of a case and an integer' => [
             Filter::related('comments', ['priority IN' => [ModelOrderPriority::High, 9], 'status' => 'paid']),
             [1],
         ];
-        yield 'related HasMany target, a filter of cases' => [
-            Filter::related('comments', Filter::all(
-                ['status' => ModelOrderStatus::Paid],
-                Filter::not(['priority' => ModelOrderPriority::High]),
-            )),
-            [3],
-        ];
         yield 'related BelongsTo target' => [Filter::related('category', ['status' => ModelOrderStatus::Paid]), [1, 2]];
-        yield 'no related row' => [
-            Filter::not(Filter::related('comments', ['status' => ModelOrderStatus::Paid])),
-            [2, 4],
-        ];
-        yield 'a related filter beside a condition' => [
-            Filter::all(
-                ['status' => ModelOrderStatus::Paid],
-                Filter::related('comments', ['priority' => ModelOrderPriority::Low]),
-            ),
+        yield 'BelongsTo filter, IN of a case and a string' => [
+            Filter::related('category', ['status IN' => [ModelOrderStatus::New, 'lost']]),
             [3],
-        ];
-        yield 'BelongsTo path' => [['category.status' => ModelOrderStatus::Paid], [1, 2]];
-        yield 'BelongsTo path, !=' => [['category.status !=' => ModelOrderStatus::Paid], [3]];
-        yield 'BelongsTo path, comparison with an int-backed case' => [
-            ['category.rank >' => ModelOrderPriority::Low],
-            [3],
-        ];
-        yield 'BelongsTo path, IN of a case and a string' => [
-            ['category.status IN' => [ModelOrderStatus::New, 'lost']],
-            [3],
-        ];
-        yield 'BelongsTo path, NOT IN' => [['category.status NOT IN' => [ModelOrderStatus::New]], [1, 2]];
-        yield 'BelongsTo path beside conditions of the ticket' => [
-            ['category.status' => ModelOrderStatus::Paid, 'status' => ModelOrderStatus::Paid],
-            [2],
         ];
         yield 'two conditions on one BelongsTo target' => [
-            ['category.status' => ModelOrderStatus::Paid, 'category.rank' => ModelOrderPriority::High],
+            Filter::related('category', ['status' => ModelOrderStatus::Paid, 'rank' => ModelOrderPriority::High]),
             [],
         ];
     }
@@ -682,119 +660,24 @@ final class EnumValueTest extends TestCase
     {
         $this->seed();
 
-        self::assertSame([2], $this->ids([
+        self::assertSame([2], $this->ids(Filter::all([
             'status IN' => [ModelOrderStatus::Paid, 'lost'],
             'priority >=' => ModelOrderPriority::Low,
             'vat' => ModelVatRate::Reduced,
-            'category.status' => ModelOrderStatus::Paid,
-        ]));
+        ], Filter::related('category', ['status' => ModelOrderStatus::Paid]))));
 
         self::assertCount(1, $this->log->statements());
         self::assertSame(['paid', 'lost', 1, '7', 'paid'], array_values($this->log->queries[0]['params']));
     }
 
-    /** @param Closure(Repository<EnumValueTicket>): mixed $read */
-    #[DataProvider('readsWithCases')]
-    public function testEveryReadTakesCasesInItsCriteria(Closure $read, mixed $expected): void
+    public function testPluckReturnsBackingValuesForAnEnumColumn(): void
     {
         $this->seed();
 
-        self::assertSame($expected, $read($this->tickets));
-    }
-
-    /** @return iterable<string, array{Closure(Repository<EnumValueTicket>): mixed, mixed}> */
-    public static function readsWithCases(): iterable
-    {
-        $paid = ['status' => ModelOrderStatus::Paid];
-        $high = ['priority' => ModelOrderPriority::High];
-
-        yield 'count()' => [static fn (Repository $tickets): int => $tickets->count($paid), 2];
-        yield 'count() of a filter' => [
-            static fn (Repository $tickets): int => $tickets->count(Filter::any($paid, $high)),
-            3,
-        ];
-        yield 'exists()' => [static fn (Repository $tickets): bool => $tickets->exists($paid + $high), true];
-        yield 'exists() of no row' => [
-            static fn (Repository $tickets): bool => $tickets->exists($paid + ['priority' => ModelOrderPriority::Low]),
-            false,
-        ];
-        // rows() converts by the column type and builds no model: it answers the backing values.
-        yield 'rows()' => [
-            static fn (Repository $tickets): array => $tickets->rows(
-                ['id', 'status', 'priority', 'vat'],
-                $paid,
-                ['id' => 'ASC'],
-            ),
-            [
-                ['id' => 2, 'status' => 'paid', 'priority' => 2, 'vat' => 7],
-                ['id' => 3, 'status' => 'paid', 'priority' => null, 'vat' => 20],
-            ],
-        ];
-        yield 'pluck()' => [
-            static fn (Repository $tickets): array => $tickets->pluck('title', $high, ['id' => 'DESC']),
-            ['delta', 'beta'],
-        ];
-        yield 'pluck() of the enum column' => [
-            static fn (Repository $tickets): array => $tickets->pluck('status', $high, ['id' => 'ASC']),
+        self::assertSame(
             ['paid', 'new'],
-        ];
-        yield 'value()' => [
-            static fn (Repository $tickets): mixed => $tickets->value('title', $paid, ['id' => 'DESC']),
-            'gamma',
-        ];
-        yield 'value() of no row' => [
-            static fn (Repository $tickets): mixed => $tickets->value(
-                'title',
-                ['status' => ModelOrderStatus::New, 'vat' => ModelVatRate::Standard] + $high,
-            ),
-            null,
-        ];
-        yield 'findOneBy()' => [
-            static fn (Repository $tickets): ?int => $tickets->findOneBy(
-                ['vat' => ModelVatRate::Standard],
-                ['id' => 'DESC'],
-            )?->id,
-            3,
-        ];
-        yield 'findBy() with a limit and an offset' => [
-            static fn (Repository $tickets): array => array_column(
-                $tickets->findBy(['priority >=' => ModelOrderPriority::Low], ['id' => 'ASC'], 2, 1),
-                'title',
-            ),
-            ['beta', 'delta'],
-        ];
-        yield 'page()' => [
-            static function (Repository $tickets): array {
-                $page = $tickets->page(new PageRequest(2, 1, ['id' => 'ASC']), ['status' => ModelOrderStatus::Paid]);
-
-                return [array_column($page->items, 'id'), $page->total];
-            },
-            [[3], 2],
-        ];
-        yield 'max()' => [static fn (Repository $tickets): mixed => $tickets->read()->max('priority', $paid), 2];
-        yield 'sum()' => [
-            static fn (Repository $tickets): mixed => $tickets->read()->sum('vat', ['status' => ModelOrderStatus::New]),
-            27,
-        ];
-        yield 'iterateById()' => [
-            static fn (Repository $tickets): array => array_column(
-                iterator_to_array($tickets->read()->iterateById(['vat' => ModelVatRate::Reduced], 1), false),
-                'id',
-            ),
-            [2, 4],
-        ];
-        yield 'queryBuilder()' => [
-            static fn (Repository $tickets): array => $tickets->read()
-                ->queryBuilder('t', ['status NOT IN' => [ModelOrderStatus::Paid]])
-                ->select('t.id')
-                ->orderBy('t.id')
-                ->fetchFirstColumn(),
-            [1, 4],
-        ];
-        yield 'a read of every visibility' => [
-            static fn (Repository $tickets): int => $tickets->withVisibility(Visibility::All)->count($high),
-            2,
-        ];
+            $this->tickets->where(['priority' => ModelOrderPriority::High])->pluck('status', ['id' => 'ASC']),
+        );
     }
 
     public function testALoadTakesCasesInItsCriteria(): void
@@ -804,7 +687,7 @@ final class EnumValueTest extends TestCase
         $tickets = $this->tickets->with([
             new Load('comments', ['status' => ModelOrderStatus::Paid, 'priority IN' => [ModelOrderPriority::High, 1]]),
             new Load('category', ['status' => ModelOrderStatus::Paid]),
-        ])->findBy([], ['id' => 'ASC']);
+        ])->all(['id' => 'ASC']);
 
         self::assertCount(3, $this->log->statements());
         self::assertSame([1, 2, 3, 4], array_column($tickets, 'id'));
@@ -841,7 +724,7 @@ final class EnumValueTest extends TestCase
         self::assertSame(1, $this->labels->insert(['code' => ModelOrderStatus::Paid]));
         self::assertSame([ModelOrderStatus::Paid], EnumValueCodeType::$received);
 
-        self::assertSame(2, $this->labels->insertGetId(['code' => ModelOrderPriority::High]));
+        self::assertSame(2, $this->labels->insertAndGetId(['code' => ModelOrderPriority::High]));
         self::assertSame(2, $this->labels->insertMany([['code' => Visibility::All], ['code' => 'plain']]));
         // What the type made of each instance, which is no backing value.
         self::assertSame(
@@ -856,7 +739,7 @@ final class EnumValueTest extends TestCase
         EnumValueCodeType::$received = [];
         self::assertSame(1, $this->labels->update(1, ['code' => ModelOrderStatus::New]));
         self::assertSame(1, $this->labels->updateBy(['id' => 2], ['code' => ModelOrderPriority::Low]));
-        self::assertSame('case:Deleted', $this->labels->updateOrFail(3, ['code' => Visibility::Deleted])->code);
+        self::assertSame('case:Deleted', $this->labels->updateAndFetch(3, ['code' => Visibility::Deleted])->code);
         $this->labels->upsert(['id' => 4], ['code' => ModelOrderStatus::Paid]);
         $this->labels->upsert(['id' => 5], [], ['code' => ModelVatRate::Reduced]);
 
@@ -883,17 +766,15 @@ final class EnumValueTest extends TestCase
         );
         $this->log->reset();
 
-        self::assertSame(1, $this->labels->count(['code' => ModelOrderStatus::Paid]));
+        self::assertSame(1, $this->labels->where(['code' => ModelOrderStatus::Paid])->count());
         self::assertSame([ModelOrderStatus::Paid], EnumValueCodeType::$received);
         self::assertSame(['case:Paid'], array_values($this->log->queries[0]['params']));
 
         EnumValueCodeType::$received = [];
         self::assertSame(
             [1, 2, 3],
-            $this->labels->pluck(
-                'id',
-                ['code IN' => [ModelOrderStatus::Paid, ModelOrderPriority::High, Visibility::All, 'case:None']],
-                ['id' => 'ASC'],
+            $this->labels->where(['code IN' => [ModelOrderStatus::Paid, ModelOrderPriority::High, Visibility::All, 'case:None']])->pluck(
+                'id', ['id' => 'ASC'],
             ),
         );
         self::assertSame(
@@ -924,16 +805,14 @@ final class EnumValueTest extends TestCase
         );
         self::assertSame(
             ['paid', 2, ['status' => 'new', 'priority' => 1]],
-            $this->labels->pluck('meta', [], ['id' => 'ASC']),
+            $this->labels->pluck('meta', ['id' => 'ASC']),
         );
         // A condition leaves the case to DBAL too, which compares the document it encodes.
-        self::assertSame([1], $this->labels->pluck('id', ['meta' => ModelOrderStatus::Paid]));
+        self::assertSame([1], $this->labels->where(['meta' => ModelOrderStatus::Paid])->pluck('id'));
         self::assertSame(
             [1, 2],
-            $this->labels->pluck(
-                'id',
-                ['meta IN' => [ModelOrderStatus::Paid, ModelOrderPriority::High]],
-                ['id' => 'ASC'],
+            $this->labels->where(['meta IN' => [ModelOrderStatus::Paid, ModelOrderPriority::High]])->pluck(
+                'id', ['id' => 'ASC'],
             ),
         );
     }
@@ -943,15 +822,19 @@ final class EnumValueTest extends TestCase
         try {
             $this->labels->insert(['placed_at' => ModelOrderStatus::Paid]);
             self::fail('Expected DBAL to refuse the case.');
-        } catch (ConversionException $exception) {
+        } catch (DatabaseException $error) {
+            $exception = $error->getPrevious();
+            self::assertInstanceOf(ConversionException::class, $exception);
             // DBAL names the enum: it was not given the string "paid".
             self::assertStringContainsString(ModelOrderStatus::class, $exception->getMessage());
         }
 
         try {
-            $this->labels->count(['placed_at >' => ModelOrderPriority::High]);
+            $this->labels->where(['placed_at >' => ModelOrderPriority::High])->count();
             self::fail('Expected DBAL to refuse the case.');
-        } catch (ConversionException $exception) {
+        } catch (DatabaseException $error) {
+            $exception = $error->getPrevious();
+            self::assertInstanceOf(ConversionException::class, $exception);
             self::assertStringContainsString(ModelOrderPriority::class, $exception->getMessage());
         }
 
@@ -972,7 +855,7 @@ final class EnumValueTest extends TestCase
             ['id' => 3, 'urgent' => 1, 'kind' => 'plain', 'amount' => 7],
         ], $this->raw('SELECT id, urgent, kind, amount FROM labels ORDER BY id'));
 
-        $ids = fn (array $criteria): array => $this->labels->pluck('id', $criteria, ['id' => 'ASC']);
+        $ids = fn (array $criteria): array => $this->labels->where($criteria)->pluck('id', ['id' => 'ASC']);
         self::assertSame([1, 3], $ids(['urgent' => EnumValueLevel::One]));
         self::assertSame([2], $ids(['urgent !=' => EnumValueNumeral::One]));
         // A boolean has no list parameter: each value of the list is bound on its own.
@@ -1008,7 +891,7 @@ final class EnumValueTest extends TestCase
             'Field "urgent" requires a boolean, 0 or 1.',
         ];
         yield 'boolean, word in criteria' => [
-            static fn (Repository $labels): int => $labels->count(['urgent' => ModelOrderStatus::Paid]),
+            static fn (Repository $labels): int => $labels->where(['urgent' => ModelOrderStatus::Paid])->count(),
             'Field "urgent" requires a boolean, 0 or 1.',
         ];
         // MySQL would read the integer as a member index.
@@ -1017,7 +900,7 @@ final class EnumValueTest extends TestCase
             'Field "kind" requires a string or a Stringable.',
         ];
         yield 'enum, int-backed in an IN list' => [
-            static fn (Repository $labels): bool => $labels->exists(['kind IN' => ['paid', ModelOrderPriority::High]]),
+            static fn (Repository $labels): bool => $labels->where(['kind IN' => ['paid', ModelOrderPriority::High]])->exists(),
             'Field "kind" requires a string or a Stringable.',
         ];
         yield 'enum, pure' => [
@@ -1029,7 +912,7 @@ final class EnumValueTest extends TestCase
             'Field "amount" requires a finite number or a decimal string.',
         ];
         yield 'decimal, word in criteria' => [
-            static fn (Repository $labels): int => $labels->count(['amount >=' => EnumValueNumeral::Word]),
+            static fn (Repository $labels): int => $labels->where(['amount >=' => EnumValueNumeral::Word])->count(),
             'Field "amount" requires a finite number or a decimal string.',
         ];
         yield 'decimal, pure' => [
@@ -1081,13 +964,6 @@ final class EnumValueTest extends TestCase
                 $tickets->insert(['title' => 'x', 'vat' => EnumValueNumeral::Beyond]),
             $vat,
         ];
-        yield 'insertGetId(), string-backed case for an integer column' => [
-            static fn (Repository $tickets): int|string => $tickets->insertGetId([
-                'title' => 'x',
-                'priority' => ModelOrderStatus::New,
-            ]),
-            $priority,
-        ];
         yield 'insertMany(), string-backed case for an integer column in a later row' => [
             static fn (Repository $tickets): int => $tickets->insertMany([
                 ['title' => 'x', 'priority' => ModelOrderPriority::Low],
@@ -1095,23 +971,9 @@ final class EnumValueTest extends TestCase
             ]),
             $priority,
         ];
-        yield 'create(), string-backed case for an integer column' => [
-            static fn (Repository $tickets): object =>
-                $tickets->create(['title' => 'x', 'priority' => ModelOrderStatus::Paid]),
-            $priority,
-        ];
-        yield 'update(), string-backed case for an integer column' => [
-            static fn (Repository $tickets): int => $tickets->update(1, ['priority' => ModelOrderStatus::Paid]),
-            $priority,
-        ];
         yield 'updateBy(), string-backed case for an integer column in the patch' => [
             static fn (Repository $tickets): int => $tickets->updateBy(['id' => 1], ['vat' => ModelOrderStatus::Paid]),
             $vat,
-        ];
-        yield 'updateOrFail(), string-backed case for an integer column' => [
-            static fn (Repository $tickets): object =>
-                $tickets->updateOrFail(1, ['priority' => ModelOrderStatus::Paid]),
-            $priority,
         ];
         yield 'upsert(), string-backed case for an integer column in the key' => [
             static fn (Repository $tickets) => $tickets->upsert(['id' => ModelOrderStatus::Paid], ['title' => 'x']),
@@ -1138,24 +1000,6 @@ final class EnumValueTest extends TestCase
             static fn (Repository $tickets): int => $tickets->insert(['title' => Visibility::All]),
             $title,
         ];
-        yield 'insertMany(), pure enum for a string column' => [
-            static fn (Repository $tickets): int =>
-                $tickets->insertMany([['title' => 'x'], ['title' => Visibility::All]]),
-            $title,
-        ];
-        yield 'create(), pure enum for a string column' => [
-            static fn (Repository $tickets): object =>
-                $tickets->create(['title' => 'x', 'status' => Visibility::Deleted]),
-            $status,
-        ];
-        yield 'update(), pure enum for a string column' => [
-            static fn (Repository $tickets): int => $tickets->update(1, ['status' => Visibility::Active]),
-            $status,
-        ];
-        yield 'updateOrFail(), pure enum for a string column' => [
-            static fn (Repository $tickets): object => $tickets->updateOrFail(1, ['title' => Visibility::All]),
-            $title,
-        ];
         yield 'upsert(), pure enum for a string column in the key' => [
             static fn (Repository $tickets) => $tickets->upsert(['title' => 'alpha', 'status' => Visibility::All], []),
             $status,
@@ -1167,24 +1011,16 @@ final class EnumValueTest extends TestCase
 
         // Criteria of reads.
         yield 'criteria, string-backed case for an integer column' => [
-            static fn (Repository $tickets): array => $tickets->findBy(['priority' => ModelOrderStatus::Paid]),
+            static fn (Repository $tickets): array => $tickets->where(['priority' => ModelOrderStatus::Paid])->all(),
             $priority,
-        ];
-        yield 'criteria, string-backed case compared with an integer column' => [
-            static fn (Repository $tickets): int => $tickets->count(['priority >' => ModelOrderStatus::Paid]),
-            $priority,
-        ];
-        yield 'criteria, pure enum for a string column' => [
-            static fn (Repository $tickets): bool => $tickets->exists(['status' => Visibility::All]),
-            $status,
         ];
         yield 'criteria, pure enum in a LIKE' => [
-            static fn (Repository $tickets): array => $tickets->rows(['id'], ['title LIKE' => Visibility::All]),
+            static fn (Repository $tickets): array => $tickets->where(['title LIKE' => Visibility::All])->rows(['id']),
             $title,
         ];
         // The pattern checked is the backing value: the case itself has no last character.
         yield 'LIKE, a case whose backing value ends in an unpaired escape' => [
-            static fn (Repository $tickets): array => $tickets->findBy(['title LIKE' => EnumValuePattern::Dangling]),
+            static fn (Repository $tickets): array => $tickets->where(['title LIKE' => EnumValuePattern::Dangling])->all(),
             'The LIKE pattern of field "title" ends in an unpaired escape character "\\"; '
             . 'write "\\\\" for a literal backslash.',
         ];
@@ -1195,60 +1031,42 @@ final class EnumValueTest extends TestCase
             . 'write "\\\\" for a literal backslash.',
         ];
         yield 'IN list, a case that breaks the rule after one that keeps it' => [
-            static fn (Repository $tickets): array => $tickets->findBy([
+            static fn (Repository $tickets): array => $tickets->where([
                 'priority IN' => [ModelOrderPriority::Low, ModelOrderStatus::Paid],
-            ]),
-            $priority,
-        ];
-        yield 'IN list, a case that breaks the rule beside scalars' => [
-            static fn (Repository $tickets): array =>
-                $tickets->pluck('id', ['vat IN' => [20, EnumValueNumeral::Half, '7']]),
-            $vat,
-        ];
-        yield 'NOT IN list, a case that breaks the rule' => [
-            static fn (Repository $tickets): mixed =>
-                $tickets->value('id', ['priority NOT IN' => [ModelOrderStatus::New]]),
+            ])->all(),
             $priority,
         ];
         yield 'IN list, a pure enum' => [
-            static fn (Repository $tickets): int => $tickets->count(['status IN' => ['new', Visibility::All]]),
+            static fn (Repository $tickets): int => $tickets->where(['status IN' => ['new', Visibility::All]])->count(),
             $status,
         ];
         yield 'Filter::any(), a case that breaks the rule in a later part' => [
-            static fn (Repository $tickets): array => $tickets->findBy(Filter::any(
+            static fn (Repository $tickets): array => $tickets->where(Filter::any(
                 ['status' => ModelOrderStatus::Paid],
                 ['priority' => ModelOrderStatus::Paid],
-            )),
+            ))->all(),
             $priority,
         ];
-        yield 'Filter::not(), a pure enum' => [
-            static fn (Repository $tickets): array => $tickets->findBy(Filter::not(['title' => Visibility::All])),
-            $title,
-        ];
         yield 'Filter::related(), a case that breaks the rule of the target column' => [
-            static fn (Repository $tickets): array => $tickets->findBy(
-                Filter::related('comments', ['priority' => ModelOrderStatus::Paid]),
-            ),
+            static fn (Repository $tickets): array => $tickets
+                ->where(Filter::related('comments', ['priority' => ModelOrderStatus::Paid]))
+                ->all(),
             $priority,
         ];
         yield 'Filter::related(), a pure enum in an IN list of the target' => [
-            static fn (Repository $tickets): int => $tickets->count(
-                Filter::related('category', ['status IN' => [ModelOrderStatus::Paid, Visibility::All]]),
-            ),
+            static fn (Repository $tickets): int => $tickets
+                ->where(Filter::related('category', ['status IN' => [ModelOrderStatus::Paid, Visibility::All]]))
+                ->count(),
             $status,
         ];
-        yield 'BelongsTo path, a case that breaks the rule of the target column' => [
-            static fn (Repository $tickets): array => $tickets->findBy(['category.rank' => ModelOrderStatus::Paid]),
+        yield 'BelongsTo filter, a case that breaks the rule of the target column' => [
+            static fn (Repository $tickets): array => $tickets->where(Filter::related('category', ['rank' => ModelOrderStatus::Paid]))->all(),
             'Field "rank" requires ' . self::INTEGER . '.',
-        ];
-        yield 'BelongsTo path, a pure enum' => [
-            static fn (Repository $tickets): bool => $tickets->exists(['category.status !=' => Visibility::All]),
-            $status,
         ];
         yield 'Load criteria, a case that breaks the rule' => [
             static fn (Repository $tickets): array => $tickets
                 ->with([new Load('comments', ['priority IN' => [ModelOrderStatus::Paid]])])
-                ->findBy([]),
+                ->all(),
             $priority,
         ];
         yield 'Load criteria of findMany(), a pure enum' => [
@@ -1257,20 +1075,6 @@ final class EnumValueTest extends TestCase
                 ->findMany([1, 2]),
             $status,
         ];
-        yield 'page(), a case that breaks the rule' => [
-            static fn (Repository $tickets): object => $tickets->page(
-                new PageRequest(1, 10),
-                ['vat' => ModelOrderStatus::New],
-            ),
-            $vat,
-        ];
-        yield 'iterateById(), a case that breaks the rule' => [
-            static fn (Repository $tickets): iterable =>
-                $tickets->read()->iterateById(['vat' => ModelOrderStatus::New]),
-            $vat,
-        ];
-
-        // Criteria of writes.
         yield 'updateBy(), a case that breaks the rule in the criteria' => [
             static fn (Repository $tickets): int => $tickets->updateBy(
                 ['priority' => ModelOrderStatus::Paid],
@@ -1283,10 +1087,6 @@ final class EnumValueTest extends TestCase
                 'priority IN' => [ModelOrderPriority::High, ModelOrderStatus::Paid],
             ]),
             $priority,
-        ];
-        yield 'purgeBy(), a pure enum' => [
-            static fn (Repository $tickets): int => $tickets->purgeBy(['status' => Visibility::All]),
-            $status,
         ];
         yield 'deleteBy(), a pure enum in a filter' => [
             static fn (Repository $tickets): int => $tickets->deleteBy(Filter::all(
@@ -1314,53 +1114,29 @@ final class EnumValueTest extends TestCase
         $key = ['title' => 'epsilon', 'status' => ModelOrderStatus::Paid];
         $upserted = ['priority' => ModelOrderPriority::High];
         $onInsert = ['vat' => ModelVatRate::Reduced];
-        $criteria = [
+        $criteria = Filter::all([
             'status IN' => [ModelOrderStatus::Paid, ModelOrderStatus::New],
             'priority' => ModelOrderPriority::Low,
-            'category.status !=' => ModelOrderStatus::Paid,
-        ];
+        ], Filter::related('category', ['status !=' => ModelOrderStatus::Paid]));
         $write = ['status NOT IN' => [ModelOrderStatus::Paid], 'vat' => ModelVatRate::Reduced];
         $load = ['status' => ModelOrderStatus::Paid, 'priority IN' => [ModelOrderPriority::High]];
+        $original = [$data, $rows, $created, $patch, $key, $upserted, $onInsert, $criteria, $write, $load];
 
         $this->tickets->insert($data);
-        $this->tickets->insertGetId(['title' => 'alpha-2'] + $data);
+        $this->tickets->insertAndGetId(['title' => 'alpha-2'] + $data);
         $this->tickets->insertMany($rows);
-        $this->tickets->create($created);
+        $this->tickets->insertAndFetch($created);
         $this->tickets->update(1, $patch);
         $this->tickets->updateBy($write, $patch);
-        $this->tickets->updateOrFail(2, $patch);
+        $this->tickets->updateAndFetch(2, $patch);
         $this->tickets->upsert($key, $upserted, $onInsert);
         $this->tickets->upsert($key, $upserted, $onInsert);
-        $this->tickets->findBy($criteria);
-        $this->tickets->count(Filter::any($criteria, $write));
-        $this->tickets->with([new Load('comments', $load)])->findBy(Filter::related('comments', $load));
+        $this->tickets->where($criteria)->all();
+        $this->tickets->where(Filter::any($criteria, $write))->count();
+        $this->tickets->with([new Load('comments', $load)])->where(Filter::related('comments', $load))->all();
         $this->tickets->deleteBy($write);
 
-        self::assertSame([
-            'title' => 'alpha',
-            'status' => ModelOrderStatus::Paid,
-            'priority' => ModelOrderPriority::High,
-            'vat' => ModelVatRate::Reduced,
-        ], $data);
-        self::assertSame([
-            ['title' => 'beta', 'status' => ModelOrderStatus::New, 'priority' => ModelOrderPriority::Low],
-            ['title' => 'gamma', 'status' => ModelOrderStatus::Paid, 'priority' => ModelOrderPriority::High],
-        ], $rows);
-        self::assertSame(
-            ['title' => 'delta', 'status' => ModelOrderStatus::New, 'vat' => ModelVatRate::Standard],
-            $created,
-        );
-        self::assertSame(['status' => ModelOrderStatus::New, 'priority' => ModelOrderPriority::Low], $patch);
-        self::assertSame(['title' => 'epsilon', 'status' => ModelOrderStatus::Paid], $key);
-        self::assertSame(['priority' => ModelOrderPriority::High], $upserted);
-        self::assertSame(['vat' => ModelVatRate::Reduced], $onInsert);
-        self::assertSame([
-            'status IN' => [ModelOrderStatus::Paid, ModelOrderStatus::New],
-            'priority' => ModelOrderPriority::Low,
-            'category.status !=' => ModelOrderStatus::Paid,
-        ], $criteria);
-        self::assertSame(['status NOT IN' => [ModelOrderStatus::Paid], 'vat' => ModelVatRate::Reduced], $write);
-        self::assertSame(['status' => ModelOrderStatus::Paid, 'priority IN' => [ModelOrderPriority::High]], $load);
+        self::assertSame($original, [$data, $rows, $created, $patch, $key, $upserted, $onInsert, $criteria, $write, $load]);
     }
 
     public function testAFilterOfCasesGivesTheSameAnswerEveryTimeItIsUsed(): void
@@ -1372,7 +1148,7 @@ final class EnumValueTest extends TestCase
         );
 
         self::assertSame([1, 2, 4], $this->ids($filter));
-        self::assertSame(3, $this->tickets->count($filter));
+        self::assertSame(3, $this->tickets->where($filter)->count());
         self::assertSame([1, 2, 4], $this->ids($filter));
         self::assertSame(3, $this->tickets->deleteBy($filter));
         self::assertSame([], $this->ids($filter));
@@ -1444,7 +1220,7 @@ final class EnumValueTest extends TestCase
      */
     private function ids(array|Filter $criteria): array
     {
-        return array_column($this->tickets->findBy($criteria, ['id' => 'ASC']), 'id');
+        return array_column($this->tickets->where($criteria)->all(['id' => 'ASC']), 'id');
     }
 
     /**

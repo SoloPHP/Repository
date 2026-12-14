@@ -16,12 +16,12 @@ use Solo\Repository\Mapping;
 final readonly class HasMany extends Relation
 {
     /**
-     * @param callable(): Mapping<TTarget> $target
+     * @param Mapping<TTarget>|(callable(): Mapping<TTarget>) $target
      * @param (callable(TOwner, list<TTarget>): TOwner)|null $assign NULL when the relation is never loaded.
      * @param array<string, string> $orderBy
      */
     public function __construct(
-        callable $target,
+        Mapping|callable $target,
         public string $foreignKey,
         ?callable $assign = null,
         array $orderBy = [],

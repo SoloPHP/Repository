@@ -6,9 +6,9 @@ namespace Solo\Repository\Relations;
 
 use Closure;
 use InvalidArgumentException;
-use Solo\Repository\Internal\Database;
 use Solo\Repository\Internal\KeyType;
 use Solo\Repository\Internal\OrderBy;
+use Solo\Repository\Internal\Sql;
 use Solo\Repository\Mapping;
 use UnexpectedValueException;
 use WeakMap;
@@ -33,10 +33,15 @@ abstract readonly class Relation
     /** @var WeakMap<Mapping<object>, Mapping<object>> */
     private WeakMap $resolved;
 
-    /** @param array<mixed> $orderBy */
-    protected function __construct(callable $target, ?callable $assign, array $orderBy = [])
+    /**
+     * @param Mapping<object>|callable $target
+     * @param array<mixed> $orderBy
+     */
+    protected function __construct(Mapping|callable $target, ?callable $assign, array $orderBy = [])
     {
-        $this->target = Closure::fromCallable($target);
+        $this->target = $target instanceof Mapping
+            ? static fn (): Mapping => $target
+            : Closure::fromCallable($target);
         $this->assign = $assign === null ? null : Closure::fromCallable($assign);
         $this->orderBy = OrderBy::normalize($orderBy);
         $this->resolved = new WeakMap();
@@ -131,14 +136,14 @@ abstract readonly class Relation
      * @param Mapping<object> $target
      */
     public function joinCondition(
-        Database $db,
+        Sql $sql,
         string $ownerAlias,
         Mapping $owner,
         string $targetAlias,
         Mapping $target,
     ): string {
-        $ownerKey = $db->qualified($ownerAlias, $this->ownerKey($owner));
-        $targetKey = $db->qualified($targetAlias, $this->targetKey($target));
+        $ownerKey = $sql->qualified($ownerAlias, $this->ownerKey($owner));
+        $targetKey = $sql->qualified($targetAlias, $this->targetKey($target));
 
         return $this instanceof BelongsTo ? $targetKey . ' = ' . $ownerKey : $ownerKey . ' = ' . $targetKey;
     }

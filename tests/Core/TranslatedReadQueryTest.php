@@ -6,17 +6,12 @@ namespace Solo\Repository\Tests\Core;
 
 use Closure;
 use DateTimeImmutable;
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
-use Psr\Log\AbstractLogger;
 use RuntimeException;
+use Solo\Repository\Database;
 use Solo\Repository\Filter;
 use Solo\Repository\Mapping;
 use Solo\Repository\PageRequest;
@@ -24,37 +19,14 @@ use Solo\Repository\ReadQuery;
 use Solo\Repository\Repository;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
-use Stringable;
 
-final class TranslatedReadQueryTest extends TestCase
+final class TranslatedReadQueryTest extends SqliteTestCase
 {
-    private Connection $connection;
-    private AbstractLogger $logger;
     private Repository $repository;
 
     protected function setUp(): void
     {
-        $this->logger = new class extends AbstractLogger {
-            /** @var list<string> */
-            public array $queries = [];
-
-            /** @var list<array<array-key, mixed>> */
-            public array $parameters = [];
-
-            public function log($level, string|Stringable $message, array $context = []): void
-            {
-                if (isset($context['sql'])) {
-                    $this->queries[] = $context['sql'];
-                    $this->parameters[] = $context['params'] ?? [];
-                }
-            }
-        };
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->logger)]);
-        $this->connection = DriverManager::getConnection(
-            ['driver' => 'pdo_sqlite', 'memory' => true],
-            $configuration,
-        );
+        parent::setUp();
         $this->connection->executeStatement('PRAGMA foreign_keys = ON');
         $this->connection->executeStatement(
             'CREATE TABLE items ('
@@ -102,23 +74,29 @@ final class TranslatedReadQueryTest extends TestCase
                 'description' => $description,
             ]);
         }
-        $this->repository = new Repository($this->connection, $this->mapping(), parameterLimit: 900);
-        $this->resetLog();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
+        $this->repository = new Repository(Database::fromDbal($this->connection, parameterLimit: 900), $this->mapping());
+        $this->log->reset();
     }
 
     public function testBareReadUsesOnlyTheDefaultLocale(): void
     {
-        self::assertSame('Alpha', $this->repository->read()->find(2)->name);
-        self::assertNull($this->repository->read()->find(10)->name);
-        self::assertCount(2, $this->logger->queries);
-        foreach ($this->logger->queries as $sql) {
+        self::assertSame('Alpha', $this->repository->find(2)->name);
+        self::assertNull($this->repository->find(10)->name);
+        self::assertCount(2, $this->log->statements());
+        foreach ($this->log->statements() as $sql) {
             self::assertSame(1, $this->joinCount($sql));
         }
+    }
+
+    public function testPairsApplyScopesAndFallbackInOneQuery(): void
+    {
+        $query = $this->repository->where(['id <=' => 3])->withLocale('uk', fallback: 'en');
+        self::assertSame(
+            [2 => 'English two', 1 => 'Ukrainian one'],
+            $query->where(['id <' => 3])->pairs('id', 'description', orderBy: ['id' => 'DESC']),
+        );
+        self::assertCount(1, $this->log->statements());
+        self::assertSame(2, $this->joinCount($this->log->statements()[0]));
     }
 
     public function testFallbackIsResolvedIndependentlyForEachField(): void
@@ -131,10 +109,10 @@ final class TranslatedReadQueryTest extends TestCase
                 ['id' => 2, 'name' => 'Zulu', 'description' => 'English two'],
                 ['id' => 3, 'name' => 'Charlie', 'description' => 'English three'],
             ],
-            $query->rows(['id', 'name', 'description'], ['id IN' => [1, 2, 3]], ['id' => 'ASC']),
+            $query->where(['id IN' => [1, 2, 3]])->rows(['id', 'name', 'description'], ['id' => 'ASC']),
         );
-        self::assertCount(1, $this->logger->queries);
-        self::assertSame(2, $this->joinCount($this->logger->queries[0]));
+        self::assertCount(1, $this->log->statements());
+        self::assertSame(2, $this->joinCount($this->log->statements()[0]));
     }
 
     public function testEmptyZeroAndWhitespaceTranslationsDoNotFallBack(): void
@@ -145,10 +123,8 @@ final class TranslatedReadQueryTest extends TestCase
                 ['id' => 5, 'name' => '0', 'description' => '0'],
                 ['id' => 6, 'name' => '   ', 'description' => '  '],
             ],
-            $this->repository->withLocale('uk', 'en')->rows(
-                ['id', 'name', 'description'],
-                ['id IN' => [4, 5, 6]],
-                ['id' => 'ASC'],
+            $this->repository->withLocale('uk', 'en')->where(['id IN' => [4, 5, 6]])->rows(
+                ['id', 'name', 'description'], ['id' => 'ASC'],
             ),
         );
     }
@@ -161,10 +137,8 @@ final class TranslatedReadQueryTest extends TestCase
                 ['id' => 8, 'name' => null, 'description' => null],
                 ['id' => 10, 'name' => 'Solo', 'description' => 'Only Ukrainian'],
             ],
-            $this->repository->withLocale('uk', 'en')->rows(
-                ['id', 'name', 'description'],
-                ['id IN' => [7, 8, 10]],
-                ['id' => 'ASC'],
+            $this->repository->withLocale('uk', 'en')->where(['id IN' => [7, 8, 10]])->rows(
+                ['id', 'name', 'description'], ['id' => 'ASC'],
             ),
         );
     }
@@ -172,13 +146,13 @@ final class TranslatedReadQueryTest extends TestCase
     public function testExplicitNoFallbackAndEqualFallbackUseOneLocaleJoin(): void
     {
         foreach ([null, 'uk'] as $fallback) {
-            $this->resetLog();
-            $item = $this->repository->read()->withLocale('uk', $fallback)->find(1);
+            $this->log->reset();
+            $item = $this->repository->withLocale('uk', $fallback)->find(1);
             self::assertNull($item->name);
             self::assertSame('Ukrainian one', $item->description);
-            self::assertSame(1, $this->joinCount($this->logger->queries[0]));
+            self::assertSame(1, $this->joinCount($this->log->statements()[0]));
             self::assertSame(1, count(array_filter(
-                $this->logger->parameters[0],
+                $this->log->queries[0]['params'],
                 static fn(mixed $value): bool => $value === 'uk',
             )));
         }
@@ -204,14 +178,14 @@ final class TranslatedReadQueryTest extends TestCase
         $mapping = $this->mapping(static function (): object {
             throw new RuntimeException('Partial rows must not hydrate.');
         });
-        $repository = new Repository($this->connection, $mapping);
+        $repository = new Repository($this->db, $mapping);
 
         self::assertSame(
             [['id' => 1, 'name' => 'Bravo']],
-            $repository->withLocale('uk', 'en')->rows(['id', 'name'], ['id' => 1]),
+            $repository->withLocale('uk', 'en')->where(['id' => 1])->rows(['id', 'name']),
         );
-        self::assertStringNotContainsString('description', $this->logger->queries[0]);
-        self::assertSame(2, $this->joinCount($this->logger->queries[0]));
+        self::assertStringNotContainsString('description', $this->log->statements()[0]);
+        self::assertSame(2, $this->joinCount($this->log->statements()[0]));
     }
 
     #[DataProvider('translatedOperators')]
@@ -222,17 +196,17 @@ final class TranslatedReadQueryTest extends TestCase
     ): void {
         $query = $this->repository->withLocale('uk', 'en');
         $criteria = Filter::all(['id IN' => [1, 2, 3, 7, 8]], [$condition => $value]);
-        $rows = $query->rows(['id', 'name'], $criteria, ['id' => 'ASC']);
+        $rows = $query->where($criteria)->rows(['id', 'name'], ['id' => 'ASC']);
 
         self::assertSame($expectedIds, array_column($rows, 'id'));
         $names = [1 => 'Bravo', 2 => 'Zulu', 3 => 'Charlie', 7 => null, 8 => null];
         foreach ($rows as $row) {
             self::assertSame($names[$row['id']], $row['name']);
         }
-        self::assertSame(count($expectedIds), $query->count($criteria));
-        self::assertSame($expectedIds !== [], $query->exists($criteria));
-        self::assertCount(3, $this->logger->queries);
-        foreach ($this->logger->queries as $sql) {
+        self::assertSame(count($expectedIds), $query->where($criteria)->count());
+        self::assertSame($expectedIds !== [], $query->where($criteria)->exists());
+        self::assertCount(3, $this->log->statements());
+        foreach ($this->log->statements() as $sql) {
             self::assertSame(2, $this->joinCount($sql));
         }
     }
@@ -263,19 +237,19 @@ final class TranslatedReadQueryTest extends TestCase
         );
         $query = $this->repository->withLocale('uk', 'en');
 
-        self::assertSame([1], array_column($query->rows(['id'], $criteria), 'id'));
+        self::assertSame([1], array_column($query->where($criteria)->rows(['id']), 'id'));
         self::assertSame(
             [1, 9],
-            array_column($query->withVisibility(Visibility::All)->rows(['id'], $criteria, ['id' => 'ASC']), 'id'),
+            array_column($query->withVisibility(Visibility::All)->where($criteria)->rows(['id'], ['id' => 'ASC']), 'id'),
         );
         self::assertSame(
             [3],
-            array_column($query->rows(['id'], Filter::all(
+            array_column($query->where(Filter::all(
                 ['id IN' => [1, 3, 7, 8]],
                 Filter::not(['name' => 'Bravo']),
-            )), 'id'),
+            ))->rows(['id']), 'id'),
         );
-        self::assertSame([], $query->rows(['id'], ['name IN' => []]));
+        self::assertSame([], $query->where(['name IN' => []])->rows(['id']));
     }
 
     public function testSortingUsesResolvedValuesEvenWithBaseOnlyProjection(): void
@@ -289,33 +263,33 @@ final class TranslatedReadQueryTest extends TestCase
                 ['id' => 3, 'name' => 'Charlie'],
                 ['id' => 2, 'name' => 'Zulu'],
             ],
-            $query->rows(['id', 'name'], $criteria, ['name' => 'ASC', 'id' => 'ASC']),
+            $query->where($criteria)->rows(['id', 'name'], ['name' => 'ASC', 'id' => 'ASC']),
         );
         self::assertSame(
             [['id' => 3]],
-            $query->rows(['id'], $criteria, ['name' => 'ASC', 'id' => 'ASC'], 1, 1),
+            $query->where($criteria)->rows(['id'], ['name' => 'ASC', 'id' => 'ASC'], 1, 1),
         );
-        self::assertSame(2, $this->joinCount($this->logger->queries[1]));
+        self::assertSame(2, $this->joinCount($this->log->statements()[1]));
     }
 
     public function testBaseProjectionCountAndExistsNeedNoTranslationJoins(): void
     {
         $query = $this->repository->withLocale('uk', 'en');
 
-        self::assertSame([['id' => 1, 'sku' => 'SKU-1']], $query->rows(['id', 'sku'], ['id' => 1]));
-        self::assertSame(8, $query->count(['enabled' => true]));
-        self::assertTrue($query->exists(['id' => 1]));
-        self::assertCount(3, $this->logger->queries);
-        foreach ($this->logger->queries as $index => $sql) {
+        self::assertSame([['id' => 1, 'sku' => 'SKU-1']], $query->where(['id' => 1])->rows(['id', 'sku']));
+        self::assertSame(8, $query->where(['enabled' => true])->count());
+        self::assertTrue($query->where(['id' => 1])->exists());
+        self::assertCount(3, $this->log->statements());
+        foreach ($this->log->statements() as $index => $sql) {
             self::assertSame(0, $this->joinCount($sql));
-            self::assertNotContains('uk', $this->logger->parameters[$index]);
-            self::assertNotContains('en', $this->logger->parameters[$index]);
+            self::assertNotContains('uk', $this->log->queries[$index]['params']);
+            self::assertNotContains('en', $this->log->queries[$index]['params']);
         }
     }
 
     public function testLocaleAndVisibilityBranchesPreserveEachOtherAndRemainReusable(): void
     {
-        $default = $this->repository->read();
+        $default = $this->repository;
         $uk = $default->withLocale('uk', 'en');
         $deleted = $uk->withVisibility(Visibility::Deleted);
         $deletedEnglish = $deleted->withLocale('en');
@@ -330,13 +304,13 @@ final class TranslatedReadQueryTest extends TestCase
 
     public function testLocaleOnUntranslatedMappingIsAllowedAndAddsNoJoins(): void
     {
-        $repository = new Repository($this->connection, $this->mapping(translated: false));
+        $repository = new Repository($this->db, $this->mapping(translated: false));
         $item = $repository->withLocale('uk', 'en')->find(1);
 
         self::assertSame('SKU-1', $item->sku);
         self::assertObjectNotHasProperty('name', $item);
-        self::assertSame(0, $this->joinCount($this->logger->queries[0]));
-        self::assertNotContains('uk', $this->logger->parameters[0]);
+        self::assertSame(0, $this->joinCount($this->log->statements()[0]));
+        self::assertNotContains('uk', $this->log->queries[0]['params']);
     }
 
     public function testLocaleValuesAreBoundParameters(): void
@@ -348,14 +322,14 @@ final class TranslatedReadQueryTest extends TestCase
             'name' => 'Exact unusual locale',
             'description' => null,
         ]);
-        $this->resetLog();
+        $this->log->reset();
 
         $item = $this->repository->withLocale($locale, 'en')->find(1);
         self::assertSame('Exact unusual locale', $item->name);
         self::assertSame('English one', $item->description);
-        self::assertStringNotContainsString($locale, $this->logger->queries[0]);
-        self::assertContains($locale, $this->logger->parameters[0]);
-        self::assertContains('en', $this->logger->parameters[0]);
+        self::assertStringNotContainsString($locale, $this->log->statements()[0]);
+        self::assertContains($locale, $this->log->queries[0]['params']);
+        self::assertContains('en', $this->log->queries[0]['params']);
     }
 
     public function testEmptyLocalesAndInvalidLogicalFieldsFailBeforeSql(): void
@@ -365,24 +339,24 @@ final class TranslatedReadQueryTest extends TestCase
                 $this->repository->withLocale($locale, $fallback);
                 self::fail('Empty locales must be rejected when configuring the query.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->logger->queries);
+                self::assertSame([], $this->log->statements());
             }
         }
 
         $query = $this->repository->withLocale('uk', 'en');
         $requests = [
-            ['rows', [['missing']]],
-            ['rows', [['name'], ['translations.name' => 'Bravo']]],
-            ['rows', [['name'], [], ['COALESCE(name, description)' => 'ASC']]],
-            ['findBy', [['name >' => null]]],
-            ['findBy', [Filter::all(['name IN' => []], ['missing' => 1])]],
+            fn () => $query->rows(['missing']),
+            fn () => $query->where(['translations.name' => 'Bravo'])->rows(['name']),
+            fn () => $query->rows(['name'], ['COALESCE(name, description)' => 'ASC']),
+            fn () => $query->where(['name >' => null])->all(),
+            fn () => $query->where(Filter::all(['name IN' => []], ['missing' => 1]))->all(),
         ];
-        foreach ($requests as [$method, $arguments]) {
+        foreach ($requests as $request) {
             try {
-                $query->{$method}(...$arguments);
+                $request();
                 self::fail('Invalid logical fields must not become SQL.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->logger->queries);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
@@ -401,23 +375,22 @@ final class TranslatedReadQueryTest extends TestCase
                 $this->repository->{$method}(...$arguments);
                 self::fail('Base writes must reject translated fields.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->logger->queries);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
 
     public function testKeysetRetainsLocaleFallbackTranslatedCriteriaAndVisibility(): void
     {
-        $query = $this->repository->read()->withVisibility(Visibility::All)->withLocale('uk', 'en');
-        $items = iterator_to_array($query->iterateById(
-            ['name IN' => ['Bravo', 'Charlie', 'Hidden UK', 'Solo']],
+        $query = $this->repository->withVisibility(Visibility::All)->withLocale('uk', 'en');
+        $items = iterator_to_array($query->where(['name IN' => ['Bravo', 'Charlie', 'Hidden UK', 'Solo']])->iterateById(
             batchSize: 2,
         ), false);
 
         self::assertSame([1, 3, 9, 10], array_column($items, 'id'));
         self::assertSame(['Bravo', 'Charlie', 'Hidden UK', 'Solo'], array_column($items, 'name'));
-        self::assertCount(3, $this->logger->queries);
-        foreach ($this->logger->queries as $sql) {
+        self::assertCount(3, $this->log->statements());
+        foreach ($this->log->statements() as $sql) {
             self::assertSame(2, $this->joinCount($sql));
             self::assertStringNotContainsString('OFFSET', $sql);
             self::assertStringNotContainsString('COUNT(', $sql);
@@ -427,17 +400,17 @@ final class TranslatedReadQueryTest extends TestCase
     public function testProjectionParameterBudgetIncludesEveryLocaleJoin(): void
     {
         foreach ([['en', null, 899], ['uk', 'en', 898]] as [$locale, $fallback, $count]) {
-            $this->resetLog();
+            $this->log->reset();
             $query = $this->repository->withLocale($locale, $fallback);
-            self::assertCount(9, $query->rows(['id', 'name'], ['id IN' => range(1, $count)]));
-            self::assertCount(900, $this->logger->parameters[0]);
+            self::assertCount(9, $query->where(['id IN' => range(1, $count)])->rows(['id', 'name']));
+            self::assertCount(900, $this->log->queries[0]['params']);
 
-            $this->resetLog();
+            $this->log->reset();
             try {
-                $query->rows(['id', 'name'], ['id IN' => range(1, $count + 1)]);
+                $query->where(['id IN' => range(1, $count + 1)])->rows(['id', 'name']);
                 self::fail('Locale parameters must count toward the query limit.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->logger->queries);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
@@ -445,19 +418,19 @@ final class TranslatedReadQueryTest extends TestCase
     public function testKeysetParameterBudgetReservesLocalesAndContinuationEagerly(): void
     {
         foreach ([['en', null, 898], ['uk', 'en', 897]] as [$locale, $fallback, $count]) {
-            $this->resetLog();
+            $this->log->reset();
             $query = $this->repository->withLocale($locale, $fallback);
-            $iterable = $query->iterateById(['id IN' => range(1, $count)], batchSize: 2);
-            self::assertSame([], $this->logger->queries);
+            $iterable = $query->where(['id IN' => range(1, $count)])->iterateById(batchSize: 2);
+            self::assertSame([], $this->log->statements());
             self::assertCount(9, iterator_to_array($iterable, false));
-            self::assertCount(900, $this->logger->parameters[1]);
+            self::assertCount(900, $this->log->queries[1]['params']);
 
-            $this->resetLog();
+            $this->log->reset();
             try {
-                $query->iterateById(['id IN' => range(1, $count + 1)], batchSize: 2);
+                $query->where(['id IN' => range(1, $count + 1)])->iterateById(batchSize: 2);
                 self::fail('Cursor and locale parameter capacity must be checked before iteration.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->logger->queries);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
@@ -466,24 +439,24 @@ final class TranslatedReadQueryTest extends TestCase
     {
         $query = $this->repository->withLocale('uk', 'en');
         $criteria = ['id IN' => range(1, 897), 'name' => 'Bravo'];
-        self::assertSame(1, $query->count($criteria));
-        self::assertTrue($query->exists($criteria));
-        self::assertCount(900, $this->logger->parameters[0]);
-        self::assertCount(900, $this->logger->parameters[1]);
-        self::assertCount(9, $query->rows(['id'], ['id IN' => range(1, 898)], ['name' => 'ASC']));
-        self::assertCount(900, $this->logger->parameters[2]);
+        self::assertSame(1, $query->where($criteria)->count());
+        self::assertTrue($query->where($criteria)->exists());
+        self::assertCount(900, $this->log->queries[0]['params']);
+        self::assertCount(900, $this->log->queries[1]['params']);
+        self::assertCount(9, $query->where(['id IN' => range(1, 898)])->rows(['id'], ['name' => 'ASC']));
+        self::assertCount(900, $this->log->queries[2]['params']);
 
-        $this->resetLog();
+        $this->log->reset();
         foreach (['count', 'exists', 'rows'] as $method) {
             try {
                 if ($method === 'rows') {
-                    $query->rows(['id'], ['id IN' => range(1, 899)], ['name' => 'ASC']);
+                    $query->where(['id IN' => range(1, 899)])->rows(['id'], ['name' => 'ASC']);
                 } else {
-                    $query->{$method}(['id IN' => range(1, 898), 'name' => 'Bravo']);
+                    $query->where(['id IN' => range(1, 898), 'name' => 'Bravo'])->{$method}();
                 }
                 self::fail('Joins needed only for WHERE or ORDER BY must count toward the parameter limit.');
             } catch (InvalidArgumentException) {
-                self::assertSame([], $this->logger->queries);
+                self::assertSame([], $this->log->statements());
             }
         }
     }
@@ -496,10 +469,10 @@ final class TranslatedReadQueryTest extends TestCase
             Filter::any(['name' => 'Bravo'], ['id NOT IN' => []]),
         );
 
-        self::assertCount(9, $query->rows(['id'], $criteria));
-        self::assertSame(0, $this->joinCount($this->logger->queries[0]));
-        self::assertCount(900, $this->logger->parameters[0]);
-        self::assertNotContains('uk', $this->logger->parameters[0]);
+        self::assertCount(9, $query->where($criteria)->rows(['id']));
+        self::assertSame(0, $this->joinCount($this->log->statements()[0]));
+        self::assertCount(900, $this->log->queries[0]['params']);
+        self::assertNotContains('uk', $this->log->queries[0]['params']);
     }
 
     public function testCustomStringKeyAndReservedIdentifiersResolveWithoutAmbiguousColumns(): void
@@ -510,7 +483,7 @@ final class TranslatedReadQueryTest extends TestCase
         );
         $this->connection->executeStatement('INSERT INTO "order" VALUES (?, ?)', ['item-1', 'base-language']);
         $this->connection->executeStatement('INSERT INTO "group" VALUES (?, ?, ?)', ['item-1', 'en', 'Chair']);
-        $repository = new Repository($this->connection, new Mapping(
+        $repository = new Repository($this->db, new Mapping(
             table: 'order',
             columns: ['key' => Types::STRING, 'language' => Types::STRING],
             hydrate: static fn(array $row): object => (object) $row,
@@ -519,7 +492,7 @@ final class TranslatedReadQueryTest extends TestCase
             translations: new Translations(
                 table: 'group',
                 foreignKey: 'key',
-                columns: ['select' => Types::STRING],
+                columns: ['select'],
                 defaultLocale: 'en',
                 localeColumn: 'language',
             ),
@@ -529,7 +502,7 @@ final class TranslatedReadQueryTest extends TestCase
         self::assertSame('Chair', $query->find('item-1')->select);
         self::assertSame(
             [['key' => 'item-1', 'language' => 'base-language', 'select' => 'Chair']],
-            $query->rows(['key', 'language', 'select'], ['select' => 'Chair'], ['select' => 'ASC']),
+            $query->where(['select' => 'Chair'])->rows(['key', 'language', 'select'], ['select' => 'ASC']),
         );
     }
 
@@ -549,7 +522,7 @@ final class TranslatedReadQueryTest extends TestCase
             translations: $translated ? new Translations(
                 table: 'item_translations',
                 foreignKey: 'item_id',
-                columns: ['name' => Types::STRING, 'description' => Types::TEXT],
+                columns: ['name', 'description'],
                 defaultLocale: $defaultLocale,
                 localeColumn: 'locale',
             ) : null,
@@ -574,28 +547,28 @@ final class TranslatedReadQueryTest extends TestCase
     {
         $query = $this->repository->withLocale('uk', fallback: 'en');
 
-        $builder = $query->queryBuilder('i', ['name LIKE' => '%o%'])->select('i.id')->orderBy('i.id');
+        $builder = $query->where(['name LIKE' => '%o%'])->dbalQuery('i')->select('i.id')->orderBy('i.id');
         self::assertSame([1, 10], $builder->fetchFirstColumn());
-        self::assertSame(2, $this->joinCount($this->logger->queries[0]));
-        self::assertStringContainsString('"i_translation"."name"', $this->logger->queries[0]);
-        self::assertStringContainsString('"i_fallback"."name"', $this->logger->queries[0]);
-        self::assertSame(['uk', 'en', '%o%'], array_values($this->logger->parameters[0]));
+        self::assertSame(2, $this->joinCount($this->log->statements()[0]));
+        self::assertStringContainsString('"i_translation"."name"', $this->log->statements()[0]);
+        self::assertStringContainsString('"i_fallback"."name"', $this->log->statements()[0]);
+        self::assertSame(['uk', 'en', '%o%'], array_values($this->log->queries[0]['params']));
 
-        $this->resetLog();
-        self::assertSame([2], $query->queryBuilder('i', ['enabled' => false])->select('i.id')->fetchFirstColumn());
-        self::assertSame(0, $this->joinCount($this->logger->queries[0]));
+        $this->log->reset();
+        self::assertSame([2], $query->where(['enabled' => false])->dbalQuery('i')->select('i.id')->fetchFirstColumn());
+        self::assertSame(0, $this->joinCount($this->log->statements()[0]));
     }
 
     public function testWithoutADefaultLocaleReadsJoinNoTranslationsAndReturnNullText(): void
     {
-        $items = new Repository($this->connection, $this->mapping(defaultLocale: null));
+        $items = new Repository($this->db, $this->mapping(defaultLocale: null));
 
-        $item = $items->read()->find(1);
+        $item = $items->find(1);
         self::assertSame([null, null], [$item->name, $item->description]);
-        self::assertSame([['id' => 2, 'name' => null]], $items->read()->rows(['id', 'name'], ['id' => 2]));
-        self::assertSame(2, $items->read()->count(['id IN' => [1, 2]]));
-        self::assertCount(3, $this->logger->queries);
-        foreach ($this->logger->queries as $sql) {
+        self::assertSame([['id' => 2, 'name' => null]], $items->where(['id' => 2])->rows(['id', 'name']));
+        self::assertSame(2, $items->where(['id IN' => [1, 2]])->count());
+        self::assertCount(3, $this->log->statements());
+        foreach ($this->log->statements() as $sql) {
             self::assertSame(0, $this->joinCount($sql));
         }
         self::assertSame('Bravo', $items->withLocale('en')->find(1)->name);
@@ -604,33 +577,27 @@ final class TranslatedReadQueryTest extends TestCase
     #[DataProvider('readsNeedingALocale')]
     public function testTranslatedConditionsSortsAndAggregatesNeedALocaleWithoutADefault(Closure $read): void
     {
-        $items = new Repository($this->connection, $this->mapping(defaultLocale: null));
+        $items = new Repository($this->db, $this->mapping(defaultLocale: null));
 
         try {
-            $read($items->read());
+            $read($items);
             self::fail('A translated field without a locale must be rejected.');
         } catch (LogicException $exception) {
             self::assertSame(
                 'Translated field "name" needs a locale: read through withLocale() or give the mapping a default locale.',
                 $exception->getMessage(),
             );
-            self::assertSame([], $this->logger->queries);
+            self::assertSame([], $this->log->statements());
         }
     }
 
     public static function readsNeedingALocale(): iterable
     {
-        yield 'condition' => [static fn(ReadQuery $query): mixed => $query->findBy(['name' => 'Bravo'])];
-        yield 'order' => [static fn(ReadQuery $query): mixed => $query->findBy([], ['name' => 'ASC'])];
+        yield 'condition' => [static fn(ReadQuery $query): mixed => $query->where(['name' => 'Bravo'])->all()];
+        yield 'order' => [static fn(ReadQuery $query): mixed => $query->all(['name' => 'ASC'])];
         yield 'aggregate' => [static fn(ReadQuery $query): mixed => $query->max('name')];
-        yield 'count' => [static fn(ReadQuery $query): mixed => $query->count(['name LIKE' => 'B%'])];
-        yield 'query builder' => [static fn(ReadQuery $query): mixed => $query->queryBuilder('i', ['name' => 'Bravo'])];
-    }
-
-    private function resetLog(): void
-    {
-        $this->logger->queries = [];
-        $this->logger->parameters = [];
+        yield 'count' => [static fn(ReadQuery $query): mixed => $query->where(['name LIKE' => 'B%'])->count()];
+        yield 'query builder' => [static fn(ReadQuery $query): mixed => $query->where(['name' => 'Bravo'])->dbalQuery('i')];
     }
 
     private function joinCount(string $sql): int

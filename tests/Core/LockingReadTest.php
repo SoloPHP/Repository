@@ -4,10 +4,6 @@ declare(strict_types=1);
 
 namespace Solo\Repository\Tests\Core;
 
-use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Platforms\AbstractPlatform;
 use Doctrine\DBAL\Platforms\MariaDBPlatform;
 use Doctrine\DBAL\Platforms\MySQLPlatform;
@@ -16,32 +12,26 @@ use Doctrine\DBAL\Query\QueryBuilder;
 use Doctrine\DBAL\Types\Types;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
+use Solo\Repository\Database;
 use Solo\Repository\Mapping;
 use Solo\Repository\Page;
 use Solo\Repository\PageRequest;
 use Solo\Repository\ReadQuery;
 use Solo\Repository\Relations\BelongsTo;
 use Solo\Repository\Repository;
-use Solo\Repository\Tests\Fixtures\QueryLog;
 use Solo\Repository\Tests\Fixtures\RecordsStatements;
 use Solo\Repository\Translations;
 use Solo\Repository\Visibility;
 
-final class LockingReadTest extends TestCase
+final class LockingReadTest extends SqliteTestCase
 {
     use RecordsStatements;
 
-    private Connection $connection;
-    private QueryLog $log;
     private Repository $items;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        parent::setUp();
         $this->connection->executeStatement(
             'CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL)',
         );
@@ -61,20 +51,15 @@ final class LockingReadTest extends TestCase
             );
         }
         $this->connection->insert('item_translations', ['item_id' => 1, 'locale' => 'en', 'name' => 'Chair']);
-        $this->items = new Repository($this->connection, $this->mapping());
+        $this->items = new Repository($this->db, $this->mapping());
         $this->log->reset();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
     }
 
     #[DataProvider('lockingReads')]
     public function testLockingReadsNeedATransactionAndRunThePlainSelectOnSqlite(\Closure $read, mixed $expected): void
     {
         try {
-            $read($this->items->read()->forUpdate());
+            $read($this->items->forUpdate());
             self::fail('A row lock outside a transaction would end with its statement.');
         } catch (LogicException $exception) {
             self::assertSame('Row locks require an active transaction.', $exception->getMessage());
@@ -83,7 +68,7 @@ final class LockingReadTest extends TestCase
 
         $this->connection->beginTransaction();
         try {
-            self::assertSame($expected, $read($this->items->read()->forUpdate()));
+            self::assertSame($expected, $read($this->items->forUpdate()));
         } finally {
             $this->connection->rollBack();
         }
@@ -98,27 +83,59 @@ final class LockingReadTest extends TestCase
     {
         yield 'find' => [static fn(ReadQuery $read): ?int => $read->find(1)?->id, 1];
         yield 'findOrFail' => [static fn(ReadQuery $read): int => $read->findOrFail('1')->id, 1];
-        yield 'findOneBy' => [static fn(ReadQuery $read): ?int => $read->findOneBy(['amount' => 20])?->id, 2];
-        yield 'findBy' => [
-            static fn(ReadQuery $read): array => array_column($read->findBy(orderBy: ['id' => 'DESC']), 'id'),
+        yield 'first' => [static fn(ReadQuery $read): ?int => $read->where(['amount' => 20])->first()?->id, 2];
+        yield 'all' => [
+            static fn(ReadQuery $read): array => array_column($read->all(orderBy: ['id' => 'DESC']), 'id'),
             [2, 1],
         ];
         yield 'rows' => [
-            static fn(ReadQuery $read): array => $read->rows(['amount'], ['id' => 2]),
+            static fn(ReadQuery $read): array => $read->where(['id' => 2])->rows(['amount']),
             [['amount' => 20]],
         ];
-        yield 'exists' => [static fn(ReadQuery $read): bool => $read->exists(['amount' => 10]), true];
+        yield 'exists' => [static fn(ReadQuery $read): bool => $read->where(['amount' => 10])->exists(), true];
         yield 'iterateById' => [
             static fn(ReadQuery $read): array => array_column(iterator_to_array($read->iterateById(), false), 'id'),
             [1, 2],
         ];
     }
 
+    #[DataProvider('emptyLockingReads')]
+    public function testEmptyLockingReadsRequireATransactionWithoutRunningSql(\Closure $read): void
+    {
+        $locked = $this->items->forUpdate();
+        self::assertSame([], $this->connection->transactional(static fn() => $read($locked)));
+        self::assertSame([], $this->log->statements());
+
+        $this->expectExceptionObject(new LogicException('Row locks require an active transaction.'));
+        try {
+            $read($locked);
+        } finally {
+            self::assertSame([], $this->log->statements());
+        }
+    }
+
+    public static function emptyLockingReads(): iterable
+    {
+        yield 'all' => [static fn(ReadQuery $read) => $read->all(limit: 0)];
+        yield 'rows' => [static fn(ReadQuery $read) => $read->rows(['id'], limit: 0)];
+        yield 'pluck' => [static fn(ReadQuery $read) => $read->pluck('id', limit: 0)];
+        yield 'pairs' => [static fn(ReadQuery $read) => $read->pairs('id', 'amount', limit: 0)];
+    }
+
+    public function testLockingIterationCanBePreparedBeforeTheTransaction(): void
+    {
+        $items = $this->items->forUpdate()->iterateById(batchSize: 1);
+        self::assertSame([], $this->log->statements());
+
+        $rows = $this->connection->transactional(static fn() => iterator_to_array($items, false));
+        self::assertSame([1, 2], array_column($rows, 'id'));
+    }
+
     public function testAnIdNoRowCanHaveDoesNotHideALockOutsideATransaction(): void
     {
         $this->expectExceptionObject(new LogicException('Row locks require an active transaction.'));
         try {
-            $this->items->read()->forUpdate()->findOrFail('007');
+            $this->items->forUpdate()->findOrFail('007');
         } finally {
             self::assertSame([], $this->log->statements());
         }
@@ -129,7 +146,7 @@ final class LockingReadTest extends TestCase
     {
         $this->connection->beginTransaction();
         try {
-            $read($this->items->read()->forUpdate());
+            $read($this->items->forUpdate());
             self::fail('Expected the locking read to be rejected.');
         } catch (LogicException $exception) {
             self::assertStringStartsWith($message, $exception->getMessage());
@@ -150,15 +167,15 @@ final class LockingReadTest extends TestCase
             static fn(ReadQuery $read): Page => $read->page(new PageRequest(1, 10)),
             'Pages do not lock rows',
         ];
-        yield 'queryBuilder' => [
-            static fn(ReadQuery $read): QueryBuilder => $read->queryBuilder('i'),
+        yield 'dbalQuery' => [
+            static fn(ReadQuery $read): QueryBuilder => $read->dbalQuery('i'),
             'Query builders do not lock rows',
         ];
     }
 
     public function testDerivedReadsKeepTheLockAndTheOriginalStaysPlain(): void
     {
-        $plain = $this->items->read();
+        $plain = $this->items;
         $locked = $plain->forUpdate();
 
         foreach (
@@ -184,7 +201,7 @@ final class LockingReadTest extends TestCase
     {
         $this->connection->beginTransaction();
         try {
-            $read = $this->items->read()->forUpdate();
+            $read = $this->items->forUpdate();
             self::assertNull($read->find(3));
             self::assertSame(3, $read->withVisibility(Visibility::Deleted)->find(3)?->id);
         } finally {
@@ -195,7 +212,7 @@ final class LockingReadTest extends TestCase
     public function testIterationChecksTheTransactionWhenItsStatementsRun(): void
     {
         $this->connection->beginTransaction();
-        $batches = $this->items->read()->forUpdate()->iterateById(batchSize: 1);
+        $batches = $this->items->forUpdate()->iterateById(batchSize: 1);
         $this->connection->rollBack();
 
         $this->expectException(LogicException::class);
@@ -212,7 +229,7 @@ final class LockingReadTest extends TestCase
         [$connection, $statements] = $this->recordingConnection($platform);
         $connection->method('getServerVersion')->willReturn($serverVersion);
 
-        (new Repository($connection, $this->mapping()))->read()->forUpdate()->find(5);
+        (new Repository(Database::fromDbal($connection), $this->mapping()))->forUpdate()->find(5);
 
         $sql = array_column($statements->getArrayCopy(), 0);
         self::assertCount(1, $sql);
@@ -237,8 +254,8 @@ final class LockingReadTest extends TestCase
     {
         [$connection, $statements] = $this->recordingConnection(new PostgreSQLPlatform());
 
-        (new Repository($connection, $this->mapping()))->withLocale('uk', 'en')->forUpdate()
-            ->findBy(['amount >' => 0], ['category.name' => 'ASC', 'name' => 'DESC']);
+        (new Repository(Database::fromDbal($connection), $this->mapping()))->withLocale('uk', 'en')->forUpdate()
+            ->where(['amount >' => 0])->all(['category.name' => 'ASC', 'name' => 'DESC']);
 
         $sql = $statements->getArrayCopy()[0][0];
         self::assertStringContainsString('LEFT JOIN "item_translations" br_base_translation', $sql);
@@ -252,10 +269,10 @@ final class LockingReadTest extends TestCase
     {
         $item = ['id' => 1, 'category_id' => 7, 'amount' => 10, 'deleted_at' => null, 'name' => null];
         [$connection, $statements] = $this->recordingConnection(new PostgreSQLPlatform(), [[$item], [$item]]);
-        $read = (new Repository($connection, $this->mapping()))->read()->forUpdate();
+        $read = (new Repository(Database::fromDbal($connection), $this->mapping()))->forUpdate();
 
-        self::assertTrue($read->exists(['amount' => 10]));
-        self::assertSame([1], array_column($read->with(['category'])->findBy(['id' => 1]), 'id'));
+        self::assertTrue($read->where(['amount' => 10])->exists());
+        self::assertSame([1], array_column($read->with(['category'])->where(['id' => 1])->all(), 'id'));
 
         $sql = array_column($statements->getArrayCopy(), 0);
         self::assertCount(3, $sql);
@@ -284,7 +301,7 @@ final class LockingReadTest extends TestCase
             ],
             hydrate: static fn(array $row): object => (object) $row,
             softDeleteColumn: 'deleted_at',
-            translations: new Translations('item_translations', 'item_id', ['name' => Types::STRING]),
+            translations: new Translations('item_translations', 'item_id', ['name']),
             relations: [
                 'category' => new BelongsTo(
                     static fn(): Mapping => $categories,

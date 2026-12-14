@@ -6,41 +6,33 @@ namespace Solo\Repository\Tests\Core;
 
 use DateTimeImmutable;
 use Doctrine\DBAL\Configuration;
-use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
-use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
-use Doctrine\DBAL\Logging\Middleware;
 use Doctrine\DBAL\Types\Types;
 use InvalidArgumentException;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use RuntimeException;
+use Solo\Repository\Database;
 use Solo\Repository\Mapping;
 use Solo\Repository\RecordNotFoundException;
 use Solo\Repository\Repository;
+use Solo\Repository\Tests\Core\Fixtures\ConnectCounter;
 use Solo\Repository\Tests\Core\Fixtures\WriteArticle;
 use Solo\Repository\Tests\Core\Fixtures\WriteArticleStatus;
 use Solo\Repository\Tests\Core\Fixtures\WriteCurrency;
-use Solo\Repository\Tests\Fixtures\QueryLog;
-use Solo\Repository\TransactionManager;
 use Solo\Repository\Translations;
+use Solo\Repository\UniqueConstraintViolationException;
 use Solo\Repository\Visibility;
 use Stringable;
 
-final class CreateTest extends TestCase
+final class InsertAndFetchTest extends SqliteTestCase
 {
-    private Connection $connection;
-    private QueryLog $log;
     private Repository $articles;
 
     protected function setUp(): void
     {
-        $this->log = new QueryLog();
-        $configuration = new Configuration();
-        $configuration->setMiddlewares([new Middleware($this->log)]);
-        $this->connection = DriverManager::getConnection(['driver' => 'pdo_sqlite', 'memory' => true], $configuration);
+        parent::setUp();
         $this->connection->executeStatement('CREATE TABLE articles (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL UNIQUE DEFAULT \'untitled\',
@@ -61,18 +53,13 @@ final class CreateTest extends TestCase
             name TEXT NOT NULL,
             decimals INTEGER NOT NULL DEFAULT 2
         )');
-        $this->articles = new Repository($this->connection, $this->articleMapping());
+        $this->articles = new Repository($this->db, $this->articleMapping());
         $this->log->reset();
-    }
-
-    protected function tearDown(): void
-    {
-        $this->connection->close();
     }
 
     public function testInsertsTheRowAndReturnsItReadBackByItsGeneratedIdInTwoStatements(): void
     {
-        $article = $this->articles->create(['title' => 'First']);
+        $article = $this->articles->insertAndFetch(['title' => 'First']);
 
         self::assertSame(1, $article->id);
         self::assertSame('First', $article->title);
@@ -82,9 +69,9 @@ final class CreateTest extends TestCase
         self::assertStringStartsWith('SELECT ', $statements[1]);
         self::assertSame([1], array_values($this->log->queries[1]['params']));
 
-        // Each create reads its own row.
+        // Each insertAndFetch() reads its own row.
         $this->log->reset();
-        $second = $this->articles->create(['title' => 'Second']);
+        $second = $this->articles->insertAndFetch(['title' => 'Second']);
         self::assertSame(2, $second->id);
         self::assertSame('Second', $second->title);
         self::assertCount(2, $this->log->statements());
@@ -93,7 +80,7 @@ final class CreateTest extends TestCase
 
     public function testTheModelCarriesTheColumnDefaultsTheInsertOmitted(): void
     {
-        $article = $this->articles->create(['title' => 'Defaults']);
+        $article = $this->articles->insertAndFetch(['title' => 'Defaults']);
 
         self::assertSame('draft', $article->status);
         self::assertSame(0, $article->views);
@@ -108,7 +95,7 @@ final class CreateTest extends TestCase
 
     public function testEmptyDataCreatesARowOfDefaultsOnly(): void
     {
-        $article = $this->articles->create([]);
+        $article = $this->articles->insertAndFetch([]);
 
         self::assertSame(1, $article->id);
         self::assertSame('untitled', $article->title);
@@ -126,7 +113,7 @@ final class CreateTest extends TestCase
             }
         };
 
-        $article = $this->articles->create(['title' => $title, 'views' => '7', 'featured' => 1]);
+        $article = $this->articles->insertAndFetch(['title' => $title, 'views' => '7', 'featured' => 1]);
 
         self::assertSame('Stringable title', $article->title);
         self::assertSame(7, $article->views);
@@ -135,19 +122,19 @@ final class CreateTest extends TestCase
 
     public function testAnExplicitIdOfAGeneratedKeyIsTheIdOfTheModel(): void
     {
-        self::assertSame(10, $this->articles->create(['id' => 10, 'title' => 'Ten'])->id);
+        self::assertSame(10, $this->articles->insertAndFetch(['id' => 10, 'title' => 'Ten'])->id);
         // A canonical integer string is the same ID, and the model holds it in the type of the key.
-        self::assertSame(12, $this->articles->create(['id' => '12', 'title' => 'Twelve'])->id);
+        self::assertSame(12, $this->articles->insertAndFetch(['id' => '12', 'title' => 'Twelve'])->id);
         // The sequence goes on after the explicit IDs.
-        self::assertSame(13, $this->articles->create(['title' => 'Generated'])->id);
+        self::assertSame(13, $this->articles->insertAndFetch(['title' => 'Generated'])->id);
         self::assertSame(3, $this->storedArticles());
     }
 
     public function testAMappingWithoutAGeneratedIdCreatesTheRowOfTheIdItIsGiven(): void
     {
-        $articles = new Repository($this->connection, $this->articleMapping(generatedId: false));
+        $articles = new Repository($this->db, $this->articleMapping(generatedId: false));
 
-        $article = $articles->create(['id' => 42, 'title' => 'Explicit']);
+        $article = $articles->insertAndFetch(['id' => 42, 'title' => 'Explicit']);
 
         self::assertSame(42, $article->id);
         self::assertSame('Explicit', $article->title);
@@ -157,15 +144,15 @@ final class CreateTest extends TestCase
             array_slice($this->log->statements(), 0, 1),
         );
         self::assertCount(2, $this->log->statements());
-        self::assertSame(43, $articles->create(['id' => '43', 'title' => 'From a string'])->id);
+        self::assertSame(43, $articles->insertAndFetch(['id' => '43', 'title' => 'From a string'])->id);
     }
 
     public function testAMappingWithoutAGeneratedIdRejectsDataWithoutTheIdBeforeSql(): void
     {
-        $articles = new Repository($this->connection, $this->articleMapping(generatedId: false));
+        $articles = new Repository($this->db, $this->articleMapping(generatedId: false));
 
         try {
-            $articles->create(['title' => 'No ID']);
+            $articles->insertAndFetch(['title' => 'No ID']);
             self::fail('A row without its explicit ID must be rejected.');
         } catch (InvalidArgumentException $exception) {
             self::assertSame('An explicit primary key is required by this mapping.', $exception->getMessage());
@@ -177,9 +164,9 @@ final class CreateTest extends TestCase
 
     public function testAStringPrimaryKeyIsReadBackAsTheStringItIs(): void
     {
-        $currencies = new Repository($this->connection, $this->currencyMapping());
+        $currencies = new Repository($this->db, $this->currencyMapping());
 
-        $euro = $currencies->create(['code' => 'EUR', 'name' => 'Euro']);
+        $euro = $currencies->insertAndFetch(['code' => 'EUR', 'name' => 'Euro']);
 
         self::assertInstanceOf(WriteCurrency::class, $euro);
         self::assertSame('EUR', $euro->code);
@@ -191,9 +178,9 @@ final class CreateTest extends TestCase
         self::assertCount(2, $this->log->statements());
 
         // A key that looks like a number is still the string the table holds.
-        self::assertSame('007', $currencies->create(['code' => '007', 'name' => 'Bond', 'decimals' => 0])->code);
+        self::assertSame('007', $currencies->insertAndFetch(['code' => '007', 'name' => 'Bond', 'decimals' => 0])->code);
         // An integer given for a string key is that key's string.
-        self::assertSame('978', $currencies->create(['code' => 978, 'name' => 'Numeric'])->code);
+        self::assertSame('978', $currencies->insertAndFetch(['code' => 978, 'name' => 'Numeric'])->code);
         self::assertSame(
             ['007', '978', 'EUR'],
             $this->connection->fetchFirstColumn('SELECT code FROM currencies ORDER BY code'),
@@ -202,10 +189,10 @@ final class CreateTest extends TestCase
 
     public function testARowInsertedAsSoftDeletedIsReturnedThoughDefaultReadsDoNotSeeIt(): void
     {
-        $articles = new Repository($this->connection, $this->articleMapping(softDelete: true));
+        $articles = new Repository($this->db, $this->articleMapping(softDelete: true));
         $deletedAt = new DateTimeImmutable('2026-03-04 05:06:07');
 
-        $archived = $articles->create(['title' => 'Archived', 'deleted_at' => $deletedAt]);
+        $archived = $articles->insertAndFetch(['title' => 'Archived', 'deleted_at' => $deletedAt]);
 
         self::assertSame(1, $archived->id);
         self::assertSame('Archived', $archived->title);
@@ -215,7 +202,7 @@ final class CreateTest extends TestCase
         self::assertSame(1, $articles->withVisibility(Visibility::Deleted)->findOrFail(1)->id);
 
         // An active row of the same mapping is returned as well.
-        $live = $articles->create(['title' => 'Live']);
+        $live = $articles->insertAndFetch(['title' => 'Live']);
         self::assertSame(2, $live->id);
         self::assertNull($live->deleted_at);
         self::assertSame(2, $articles->findOrFail(2)->id);
@@ -225,58 +212,94 @@ final class CreateTest extends TestCase
     {
         $this->translate(5, 'en', 'Hello');
         $this->translate(5, 'uk', 'Привіт');
-        $articles = new Repository($this->connection, $this->articleMapping(
+        $articles = new Repository(Database::fromDbal($this->connection, parameterLimit: 2), $this->articleMapping(
             translations: new Translations(
                 'article_translations',
                 'article_id',
-                ['headline' => Types::STRING],
+                ['headline'],
                 defaultLocale: 'en',
             ),
         ));
         $this->log->reset();
 
         // A new row has no translation yet: the translated field is there and NULL.
-        $fresh = $articles->create(['title' => 'Fresh']);
+        $fresh = $articles->insertAndFetch(['title' => 'Fresh']);
         self::assertSame(1, $fresh->id);
         self::assertTrue(property_exists($fresh, 'headline'));
         self::assertNull($fresh->headline);
         self::assertCount(2, $this->log->statements());
 
         // A translation that already waits for the ID is read in the default locale.
-        $translated = $articles->create(['id' => 5, 'title' => 'Translated']);
+        $translated = $articles->insertAndFetch(['id' => 5, 'title' => 'Translated']);
         self::assertSame(5, $translated->id);
         self::assertSame('Hello', $translated->headline);
+    }
+
+    public function testReadBudgetFailureCannotLeaveAnInsertedRow(): void
+    {
+        $mapping = $this->articleMapping(translations: new Translations(
+            'article_translations',
+            'article_id',
+            ['headline'],
+            defaultLocale: 'en',
+        ));
+        $articles = new Repository(Database::fromDbal($this->connection, parameterLimit: 1), $mapping);
+        try {
+            $articles->insertAndFetch(['title' => 'One parameter']);
+            self::fail('The read needs a second parameter for the locale.');
+        } catch (InvalidArgumentException $e) {
+            self::assertStringContainsString('parameter limit', $e->getMessage());
+        }
+        self::assertSame([], $this->log->statements());
+        self::assertSame(0, $this->storedArticles());
+    }
+
+    public function testAHydrationFailureRollsBackTheInsert(): void
+    {
+        $articles = new Repository($this->db, new Mapping(
+            'articles',
+            ['id' => Types::INTEGER, 'title' => Types::STRING],
+            static fn(array $row): object => throw new RuntimeException('Invalid model'),
+        ));
+        try {
+            $articles->insertAndFetch(['title' => 'Incomplete']);
+            self::fail('Hydration should fail.');
+        } catch (RuntimeException $error) {
+            self::assertSame('Invalid model', $error->getMessage());
+        }
+        self::assertSame(0, $this->storedArticles());
+        self::assertFalse($this->connection->isTransactionActive());
     }
 
     public function testATranslatedMappingWithoutADefaultLocaleReturnsNullTranslatedFields(): void
     {
         $this->translate(5, 'en', 'Hello');
-        $articles = new Repository($this->connection, $this->articleMapping(
-            translations: new Translations('article_translations', 'article_id', ['headline' => Types::STRING]),
+        $articles = new Repository($this->db, $this->articleMapping(
+            translations: new Translations('article_translations', 'article_id', ['headline']),
         ));
 
-        $article = $articles->create(['id' => 5, 'title' => 'No locale']);
+        $article = $articles->insertAndFetch(['id' => 5, 'title' => 'No locale']);
 
         self::assertSame(5, $article->id);
         self::assertTrue(property_exists($article, 'headline'));
         self::assertNull($article->headline);
     }
 
-    public function testATranslatedFieldIsNotAColumnCreateWrites(): void
+    public function testATranslatedFieldIsNotAColumnInsertAndFetchWrites(): void
     {
-        $articles = new Repository($this->connection, $this->articleMapping(
+        $articles = new Repository($this->db, $this->articleMapping(
             translations: new Translations(
                 'article_translations',
                 'article_id',
-                ['headline' => Types::STRING],
+                ['headline'],
                 defaultLocale: 'en',
             ),
         ));
         $this->log->reset();
 
         try {
-            $articles->create(['title' => 'Translated', 'headline' => 'Hello']);
-            self::fail('A translated field is written through translations(), not create().');
+            $articles->insertAndFetch(['title' => 'Translated', 'headline' => 'Hello']);
+            self::fail('A translated field is written through translations(), not insertAndFetch().');
         } catch (InvalidArgumentException $exception) {
             self::assertSame('Unknown mapped column "headline" of "articles".', $exception->getMessage());
         }
@@ -292,14 +315,14 @@ final class CreateTest extends TestCase
         string $message,
     ): void {
         $articles = new Repository(
-            $this->connection,
+            $this->db,
             $this->articleMapping(hydrator: $hydrator, primaryKey: $primaryKey),
         );
         $this->log->reset();
 
         try {
-            $articles->create(['title' => 'Never stored']);
-            self::fail('A mapping that cannot return the model must reject create().');
+            $articles->insertAndFetch(['title' => 'Never stored']);
+            self::fail('A mapping that cannot return the model must reject insertAndFetch().');
         } catch (LogicException $exception) {
             // Not one of its subclasses, such as the InvalidArgumentException of bad data.
             self::assertSame(LogicException::class, $exception::class);
@@ -312,32 +335,39 @@ final class CreateTest extends TestCase
 
     public static function mappingsThatCannotReadTheRowBack(): iterable
     {
-        yield 'no hydrator' => [false, 'id', 'create() requires a hydrator; mapping "articles" has none.'];
-        yield 'no primary key' => [true, null, 'create() requires a primary key; mapping "articles" has none.'];
-        yield 'neither' => [false, null, 'create() requires a primary key; mapping "articles" has none.'];
+        yield 'no hydrator' => [false, 'id', 'insertAndFetch() requires a hydrator; mapping "articles" has none.'];
+        yield 'no primary key' => [true, null, 'insertAndFetch() requires a primary key; mapping "articles" has none.'];
+        yield 'neither' => [false, null, 'insertAndFetch() requires a primary key; mapping "articles" has none.'];
     }
 
-    public function testTheSameRowsOnlyMappingStillInsertsWithInsertGetId(): void
+    public function testTheSameRowsOnlyMappingStillInsertsWithInsertAndGetId(): void
     {
-        // The check is create()'s own: the insert it is made of needs no hydrator.
-        $articles = new Repository($this->connection, $this->articleMapping(hydrator: false));
+        // The check is insertAndFetch()'s own: the insert it is made of needs no hydrator.
+        $articles = new Repository($this->db, $this->articleMapping(hydrator: false));
 
-        self::assertSame(1, $articles->insertGetId(['title' => 'Rows only']));
+        self::assertSame(1, $articles->insertAndGetId(['title' => 'Rows only']));
         self::assertSame(1, $this->storedArticles());
     }
 
     #[DataProvider('invalidData')]
-    public function testInvalidDataIsRejectedBeforeSql(array $data, string $message): void
+    public function testInvalidDataDoesNotOpenAConnection(array $data, string $message): void
     {
-        try {
-            $this->articles->create($data);
-            self::fail('Invalid data must be rejected.');
-        } catch (InvalidArgumentException $exception) {
-            self::assertSame($message, $exception->getMessage());
-        }
+        $counter = new ConnectCounter();
+        $connection = DriverManager::getConnection(
+            ['driver' => 'pdo_sqlite', 'memory' => true],
+            (new Configuration())->setMiddlewares([$counter]),
+        );
+        $articles = new Repository(Database::fromDbal($connection), $this->articleMapping(
+            translations: new Translations('article_translations', 'article_id', ['headline'], defaultLocale: 'en'),
+        ));
 
-        self::assertSame([], $this->log->statements());
-        self::assertSame(0, $this->storedArticles());
+        try {
+            $articles->insertAndFetch($data);
+            self::fail('Invalid data must be rejected.');
+        } catch (InvalidArgumentException $error) {
+            self::assertSame($message, $error->getMessage());
+        }
+        self::assertSame(0, $counter->connections);
     }
 
     public static function invalidData(): iterable
@@ -379,11 +409,11 @@ final class CreateTest extends TestCase
 
     public function testAFailedInsertIsNotReadBack(): void
     {
-        $this->articles->create(['title' => 'Taken']);
+        $this->articles->insertAndFetch(['title' => 'Taken']);
         $this->log->reset();
 
         try {
-            $this->articles->create(['title' => 'Taken']);
+            $this->articles->insertAndFetch(['title' => 'Taken']);
             self::fail('Expected a unique constraint violation.');
         } catch (UniqueConstraintViolationException) {
             self::assertSame(['INSERT INTO "articles" ("title") VALUES (?)'], $this->log->statements());
@@ -394,7 +424,7 @@ final class CreateTest extends TestCase
 
     public function testARowRemovedBetweenTheInsertAndTheReadIsReportedAsNotFound(): void
     {
-        // Another writer deletes the row after the insert, just before create() reads it.
+        // Simulate a trigger deleting the new row on this connection.
         $this->log->beforeStatement = function (string $sql): void {
             if (str_starts_with($sql, 'SELECT ')) {
                 $this->log->beforeStatement = null;
@@ -403,7 +433,7 @@ final class CreateTest extends TestCase
         };
 
         try {
-            $this->articles->create(['title' => 'Short-lived']);
+            $this->articles->insertAndFetch(['title' => 'Short-lived']);
             self::fail('A row that is gone before the read cannot be returned.');
         } catch (RecordNotFoundException $exception) {
             self::assertSame('articles', $exception->table);
@@ -418,15 +448,15 @@ final class CreateTest extends TestCase
         self::assertSame('DELETE FROM articles', $statements[2]);
     }
 
-    public function testCreateTakesPartInTheSurroundingTransaction(): void
+    public function testInsertAndFetchTakesPartInTheSurroundingTransaction(): void
     {
-        $transactions = new TransactionManager($this->connection);
+        $transactions = $this->db;
         $failure = new RuntimeException('Abort the operation');
 
         try {
-            $transactions->run(function () use ($failure): void {
+            $transactions->transaction(function () use ($failure): void {
                 // The read sees the row of its own transaction.
-                self::assertSame('Rolled back', $this->articles->create(['title' => 'Rolled back'])->title);
+                self::assertSame('Rolled back', $this->articles->insertAndFetch(['title' => 'Rolled back'])->title);
                 throw $failure;
             });
             self::fail('The operation must fail.');
@@ -435,7 +465,7 @@ final class CreateTest extends TestCase
         }
         self::assertSame(0, $this->storedArticles());
 
-        $kept = $transactions->run(fn (): object => $this->articles->create(['title' => 'Committed']));
+        $kept = $transactions->transaction(fn (): object => $this->articles->insertAndFetch(['title' => 'Committed']));
         self::assertSame('Committed', $kept->title);
         self::assertSame(1, $this->storedArticles());
     }
@@ -443,12 +473,12 @@ final class CreateTest extends TestCase
     public function testAModelMappedFromItsConstructorIsBuiltWithItsDefaultsAndEnums(): void
     {
         $articles = new Repository(
-            $this->connection,
+            $this->db,
             Mapping::of(WriteArticle::class, 'articles', softDeleteColumn: 'deleted_at'),
         );
         $this->log->reset();
 
-        $draft = $articles->create(['title' => 'Typed']);
+        $draft = $articles->insertAndFetch(['title' => 'Typed']);
 
         self::assertInstanceOf(WriteArticle::class, $draft);
         self::assertSame(1, $draft->id);
@@ -460,7 +490,7 @@ final class CreateTest extends TestCase
         self::assertCount(2, $this->log->statements());
 
         // A backed enum is written as its backing value and read back as the case.
-        $published = $articles->create([
+        $published = $articles->insertAndFetch([
             'title' => 'Out',
             'status' => WriteArticleStatus::Published,
             'views' => 3,
@@ -476,7 +506,7 @@ final class CreateTest extends TestCase
     public function testAnImmutableModelIsBuiltOnceByTheHydratorFromTheStoredRow(): void
     {
         $rows = [];
-        $currencies = new Repository($this->connection, $this->currencyMapping(
+        $currencies = new Repository($this->db, $this->currencyMapping(
             static function (array $row) use (&$rows): WriteCurrency {
                 $rows[] = $row;
 
@@ -484,7 +514,7 @@ final class CreateTest extends TestCase
             },
         ));
 
-        $yen = $currencies->create(['code' => 'JPY', 'name' => 'Yen', 'decimals' => '0']);
+        $yen = $currencies->insertAndFetch(['code' => 'JPY', 'name' => 'Yen', 'decimals' => '0']);
 
         self::assertTrue((new ReflectionClass($yen))->isReadOnly());
         self::assertInstanceOf(WriteCurrency::class, $yen);
@@ -492,7 +522,7 @@ final class CreateTest extends TestCase
         // The hydrator gets the row once, as the table stores it: with the converted default types.
         self::assertSame([['code' => 'JPY', 'name' => 'Yen', 'decimals' => 0]], $rows);
 
-        $euro = $currencies->create(['code' => 'EUR', 'name' => 'Euro']);
+        $euro = $currencies->insertAndFetch(['code' => 'EUR', 'name' => 'Euro']);
         self::assertNotSame($yen, $euro);
         self::assertSame(2, $euro->decimals);
         self::assertCount(2, $rows);
@@ -530,7 +560,6 @@ final class CreateTest extends TestCase
             columns: ['code' => Types::STRING, 'name' => Types::STRING, 'decimals' => Types::INTEGER],
             hydrate: $hydrate ?? static fn(array $row): WriteCurrency => new WriteCurrency(...$row),
             primaryKey: 'code',
-            generatedId: false,
         );
     }
 
