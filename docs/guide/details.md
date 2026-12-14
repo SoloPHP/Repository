@@ -381,8 +381,10 @@ one extra parameter on the read. A failed hydration rolls the insert back.
 
 A patch does not change omitted fields; NULL writes SQL NULL. Values are checked against the column type before SQL, by the same rules as criteria values: `update($id, ['quantity' => 'abc'])` throws instead of writing 0. The primary key cannot be changed. An empty patch returns 0 without SQL. `updateBy/deleteBy` accept only base columns and logical groups; relation and translation predicates are rejected, so that no portable UPDATE/DELETE with JOINs is promised.
 
-`updateAndFetch(id, patch)` checks and locks the active row before updating it.
-The final locking read returns the stored model even if the driver reports zero changed rows.
+`updateAndFetch(id, patch)` checks and locks the active row before updating it. SQLite has no row
+locks, and a transaction that reads first cannot wait for another writer, so there the update runs
+first and the final read reports a missing row.
+The final read, a locking one except on SQLite, returns the stored model even if the driver reports zero changed rows.
 A missing row raises `RecordNotFoundException`. An invalid ID raises `InvalidArgumentException`. An empty patch only
 calls `findOrFail`. See [write semantics](./api.md#repository-writes).
 
@@ -400,6 +402,10 @@ Combine operations with `$db->transaction(...)` on the shared database. A single
 `LinkSet` provides `attach(id, ids): void`, `detach(id, ids): void` and `sync(id, ids): void`. Input IDs are normalized by the type of the target's primary key and deduplicated; their order is not kept. Attaching an existing link and detaching a missing one are no-ops; `sync` sets the exact set, and `sync(id, [])` clears it. Attaching or detaching an empty list does nothing.
 
 A sync reads every physical pivot row of the owner, including references to hidden soft-deleted targets. An attach looks only for the links it is given, unless the target keys are strings or the list exceeds one statement. Display filters do not become write filters. For string IDs, LinkSet also reads the canonical keys through SQL, so that attach, detach and sync follow the database collation and different spellings of one ID. FK errors are not hidden. A pair that another writer stored after the operation read the set is skipped instead of becoming a unique-key error: the INSERT carries `ON CONFLICT (foreignPivotKey, relatedPivotKey) DO NOTHING` on PostgreSQL and SQLite, which therefore need the required UNIQUE on the pair, and `ON DUPLICATE KEY UPDATE` on MySQL and MariaDB, where a conflict with any unique index of the pivot counts as that pair. The transaction guarantees a rollback of a partial change but does not serialize concurrent syncs and attaches. Concurrent attaches of one pair succeed on MySQL and on PostgreSQL in READ COMMITTED. A transaction whose snapshot is older than the other writer's commit is refused by MariaDB with snapshot isolation (the default since 11.6) with error 1020, and by PostgreSQL in REPEATABLE READ and SERIALIZABLE with a serialization failure; two syncs of one set can still interleave. When several processes must arrive at one set, the application takes the owner's lock (`lockForUpdate()` as the transaction's first statement) or another strategy for concurrent writes in a shared transaction. On PostgreSQL the owner's lock is enough in READ COMMITTED, its default; in REPEATABLE READ the snapshot is taken before the lock is granted, so a writer that waited can still sync against the old set without an error.
+
+On SQLite, `attach` and `sync` with a nonempty list start with a DELETE of no rows, which takes the write lock before
+the first read. Without it SQLite would refuse the later write at once, rather than wait, while
+another connection writes.
 
 ## Large reads and complex SQL
 

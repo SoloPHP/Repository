@@ -679,15 +679,27 @@ Patch semantics preserve omitted fields and write SQL NULL for explicit NULL. Pa
 
 `updateAndFetch($id, $patch)` validates the patch and requires an active row.
 A missing or soft-deleted row raises `RecordNotFoundException`. An invalid ID raises `InvalidArgumentException` as in `findOrFail()`.
-With an empty patch it runs only `findOrFail()`. Otherwise it performs three statements in a
-transaction or nested savepoint.
+With an empty patch it runs only `findOrFail()`. Otherwise it works in a transaction or nested
+savepoint. On MySQL, MariaDB and PostgreSQL it performs three statements.
 
 1. Check that the active row exists and lock it for update.
 2. Update that row. Setting a column to its current value is valid.
 3. Read the model with the lock, so a previous MySQL snapshot cannot supply an older value.
 
-SQLite uses plain reads inside the transaction. A failed update, read or hydration
-rolls back the operation. Use `update()` when you only need the affected count.
+SQLite has no row locks, so there it runs only the update and then a plain read, which also
+finds out that the row is missing. Writing first lets the call wait for another writer of the
+same file, up to the connection's busy timeout: 60 seconds by default with `pdo_sqlite`, none
+with `sqlite3`.
+
+A failed update, read or hydration rolls back the operation. Use `update()` when you only need
+the affected count.
+
+::: warning SQLite transactions that read before they write
+SQLite does not wait when a transaction that has already read starts to write while another
+connection is writing. If your own transaction reads before `updateAndFetch()`,
+a `LinkSet` change or any other write, that write can fail at once with
+`RetryableTransactionException`. Write first, or restart the whole transaction.
+:::
 
 With soft deletion, update methods affect only active rows. Delete methods set a UTC timestamp only on active rows; deleting an already deleted row returns zero without replacing its timestamp. `restore()` clears a deleted row's timestamp and requires soft-delete metadata. `purge()` and `purgeBy()` always delete physically, regardless of visibility; `purgeBy()` rejects empty criteria like `deleteBy()`. Without soft deletion, delete methods delete physically. Database FK rules determine cleanup of translations and pivot rows.
 
@@ -716,6 +728,14 @@ The relation must be `BelongsToMany`. Owner and target IDs are normalized using 
 Empty attach/detach lists execute no SQL after ID validation. Existing-link attach is a no-op in state, but can perform reads. `attach()` with integer target keys reads only the links it is given, as long as they fit one statement; with string keys or more links, as `sync()` always does, it reads every link of the owner. These operations use physical pivot rows, including soft-deleted owners/targets; read visibility and Load criteria do not apply. String keys are resolved through SQL so comparisons respect the database's collation. Foreign-key violations propagate, and orphan cleanup for a schema without the required FKs is not promised. A pair that another writer stored after the operation read the set is skipped rather than raised as a unique violation: the INSERT carries `ON CONFLICT (foreignPivotKey, relatedPivotKey) DO NOTHING` on PostgreSQL and SQLite, which therefore need the required UNIQUE pair, and `ON DUPLICATE KEY UPDATE` on MySQL and MariaDB, which treat a conflict over any unique index of the pivot as that pair.
 
 All nonempty attach/detach operations and every sync use a transaction/savepoint and split large statements. This provides rollback, not serialization of concurrent edits to the same set. Concurrent attaches of one pair both succeed on MySQL and on PostgreSQL in READ COMMITTED. A transaction whose snapshot is older than the other writer's commit is refused instead by MariaDB with `innodb_snapshot_isolation` (its default since 11.6, error 1020) and by PostgreSQL in REPEATABLE READ or SERIALIZABLE (a serialization failure), and two syncs of one set can still interleave. Writers that must agree on a final set need an application lock, such as `lockForUpdate()` of the owner row as the first statement of their transaction. On PostgreSQL this works in READ COMMITTED, its default. In REPEATABLE READ the snapshot is taken before the lock is granted, so a writer that waited can still sync against the old set without an error. If every writer uses SERIALIZABLE, that writer gets a `RetryableTransactionException` instead and must repeat its transaction, unless its sync found nothing to change in the old set: then it commits, and the other writer's set stays. No automatic retries or blanket `INSERT IGNORE` are used: only the conflict over the pair itself is skipped.
+
+On SQLite, `attach()` and `sync()` with a nonempty list take the write lock of the database
+before they read, with a DELETE that matches no rows. They wait for another writer up to the
+connection's busy timeout, even when every link already exists, and inside your own transaction
+they hold the lock until it ends. If the connection restricts statements with an authorizer,
+`attach()` also needs permission to DELETE from the pivot table. In your own transaction,
+[write before you read](#repository-writes), and note that `lockForUpdate()` is a plain
+read there.
 
 ## Transactions and the DBAL escape hatch
 

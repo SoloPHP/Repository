@@ -54,7 +54,7 @@ final class UpdateAndFetchTest extends SqliteTestCase
         $this->log->reset();
     }
 
-    public function testReturnsTheRowAsItIsAfterTheUpdateBetweenTwoLockingReads(): void
+    public function testWritesBeforeItReadsAndReturnsTheRowAsItIsAfterTheUpdate(): void
     {
         $item = $this->items->updateAndFetch(1, ['sku' => 'changed', 'amount' => 15, 'note' => null]);
 
@@ -65,10 +65,9 @@ final class UpdateAndFetchTest extends SqliteTestCase
         self::assertNull($item->deleted_at);
 
         $statements = $this->log->statements();
-        self::assertCount(3, $statements);
-        self::assertStringStartsWith('SELECT ', $statements[0]);
-        self::assertStringStartsWith('UPDATE "items" SET ', $statements[1]);
-        self::assertStringStartsWith('SELECT ', $statements[2]);
+        self::assertCount(2, $statements);
+        self::assertStringStartsWith('UPDATE "items" SET ', $statements[0]);
+        self::assertStringStartsWith('SELECT ', $statements[1]);
 
         // Only the row of the ID is changed.
         self::assertSame([
@@ -318,8 +317,8 @@ final class UpdateAndFetchTest extends SqliteTestCase
             self::fail('Expected a unique constraint violation.');
         } catch (UniqueConstraintViolationException) {
             $statements = $this->log->statements();
-            self::assertCount(2, $statements);
-            self::assertStringStartsWith('UPDATE "items" SET ', $statements[1]);
+            self::assertCount(1, $statements);
+            self::assertStringStartsWith('UPDATE "items" SET ', $statements[0]);
         }
 
         self::assertSame($before, $this->stored());
@@ -329,7 +328,7 @@ final class UpdateAndFetchTest extends SqliteTestCase
     {
         // Simulate a trigger changing visibility just before the final read.
         $this->log->beforeStatement = function (string $sql): void {
-            if (str_starts_with($sql, 'SELECT ') && count($this->log->selects()) === 2) {
+            if (str_starts_with($sql, 'SELECT ') && count($this->log->selects()) === 1) {
                 $this->log->beforeStatement = null;
                 $this->connection->executeStatement("UPDATE items SET deleted_at = '2026-06-07 08:09:10' WHERE id = 1");
             }
@@ -363,7 +362,7 @@ final class UpdateAndFetchTest extends SqliteTestCase
 
         self::assertSame(11, $item->amount);
         self::assertSame('Chair', $item->name);
-        self::assertCount(3, $this->log->statements());
+        self::assertCount(2, $this->log->statements());
         // A row without a translation in the default locale has the field, as NULL.
         $untranslated = $items->updateAndFetch(2, ['amount' => 22]);
         self::assertTrue(property_exists($untranslated, 'name'));

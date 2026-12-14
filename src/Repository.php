@@ -179,6 +179,7 @@ readonly class Repository extends ReadQuery
 
     /**
      * Lock the active row, apply the patch and hydrate the result in one transaction.
+     * SQLite has no row locks: there the patch is applied first, which locks the database.
      * An empty patch only reads. Unchanged values still return the matching model.
      *
      * @param array<string, mixed> $patch
@@ -197,7 +198,9 @@ readonly class Repository extends ReadQuery
 
         return $this->db->transaction(function () use ($id, $criteria, $patch): object {
             $locked = $this->forUpdate();
-            if (!$locked->where($criteria)->exists()) {
+            // SQLite ignores its busy timeout when a transaction that has already read starts to
+            // write during another write. So it writes first, and the final read finds a missing row.
+            if ($this->sql->dialect() !== Dialect::SQLite && !$locked->where($criteria)->exists()) {
                 throw new RecordNotFoundException($this->mapping->table, $id);
             }
             $this->executeUpdate($criteria, $patch, Visibility::Active);

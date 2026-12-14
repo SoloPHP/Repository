@@ -6,6 +6,7 @@ namespace Solo\Repository;
 
 use Doctrine\DBAL\Result;
 use InvalidArgumentException;
+use Solo\Repository\Internal\Dialect;
 use Solo\Repository\Internal\Insert;
 use Solo\Repository\Internal\KeyType;
 use Solo\Repository\Internal\PrimaryKey;
@@ -91,6 +92,7 @@ final readonly class LinkSet
 
                 return;
             }
+            $this->lockSqlite();
             $id = $this->canonicalOwnerId($id);
             $ids = $this->canonicalTargetIds($ids);
             $existing = $this->existingIds($id, $removeMissing ? null : $ids);
@@ -99,6 +101,22 @@ final readonly class LinkSet
             }
             $this->insertLinks($id, array_diff_key($ids, $existing));
         });
+    }
+
+    /**
+     * SQLite ignores its busy timeout when a transaction that has already read starts to write
+     * during another write. A DELETE of no rows takes the write lock before the first read, so the
+     * operation waits for the other writer instead of failing at once.
+     */
+    private function lockSqlite(): void
+    {
+        if ($this->sql->dialect() === Dialect::SQLite) {
+            $this->sql->statement(
+                'DELETE FROM ' . $this->sql->quote($this->relation->pivotTable) . ' WHERE 1 = 0',
+                [],
+                [],
+            );
+        }
     }
 
     /**

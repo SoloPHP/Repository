@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `updateAndFetch()` on SQLite waits for another writer within the busy timeout. It read the
+  row before updating it, and SQLite does not wait when a transaction that has already read
+  starts to write, so concurrent calls on one database file failed at once with
+  `RetryableTransactionException`. On SQLite it now updates first and then reads the model;
+  MySQL, MariaDB and PostgreSQL still lock the row first.
+- `LinkSet::attach()` and `sync()` on SQLite wait for another writer for the same reason. They
+  now take the write lock before reading the stored links, so attaching links that already exist
+  waits for it too, and `attach()` needs permission to DELETE from the pivot table if the
+  connection has an authorizer. Other databases run the same statements as before.
+- Both fixes cover transactions that have not read yet. If your own SQLite transaction reads
+  first, a later write can still fail at once; write first or restart the transaction.
+
 ## 2.0.0 — 2026-12-14
 
 See [Upgrading to 2.0](https://solophp.github.io/Repository/guide/upgrade) for a migration checklist.

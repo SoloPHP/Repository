@@ -83,13 +83,14 @@ final class LinkSetTest extends SqliteTestCase
         $this->log->reset();
 
         $links->attach(1, [50, 51]);
-        self::assertSame([[1, 50, 51], [1, 51]], $this->log->boundValues());
+        // The first statement binds nothing: it takes the write lock of SQLite.
+        self::assertSame([[], [1, 50, 51], [1, 51]], $this->log->boundValues());
         self::assertSame(range(1, 51), $this->ids(1));
 
         // A sync compares the whole set.
         $this->log->reset();
         $links->sync(1, range(1, 51));
-        self::assertSame([[1]], $this->log->boundValues());
+        self::assertSame([[], [1]], $this->log->boundValues());
     }
 
     public function testAttachOfMoreLinksThanOneStatementHoldsReadsThemAll(): void
@@ -97,7 +98,7 @@ final class LinkSetTest extends SqliteTestCase
         $this->links($this->mapping)->attach(1, [1, 2, 9]);
         $links = (new Repository(Database::fromDbal($this->connection, parameterLimit: 3), $this->mapping))->links('tags');
 
-        foreach ([[[2, 3], [[1, 2, 3], [1, 3]]], [[1, 2, 3, 4], [[1], [1, 4]]]] as [$ids, $bound]) {
+        foreach ([[[2, 3], [[], [1, 2, 3], [1, 3]]], [[1, 2, 3, 4], [[], [1], [1, 4]]]] as [$ids, $bound]) {
             $this->log->reset();
             $links->attach(1, $ids);
             self::assertSame($bound, $this->log->boundValues());
@@ -228,7 +229,8 @@ final class LinkSetTest extends SqliteTestCase
             $this->log->queries,
             static fn (array $query): bool => preg_match('/^(INSERT|DELETE)\b/', $query['sql']) === 1,
         );
-        self::assertSame([], $writes);
+        // Only the statement that takes the write lock of SQLite; it deletes nothing.
+        self::assertSame(['DELETE FROM "case_links" WHERE 1 = 0'], array_column($writes, 'sql'));
         self::assertSame([['owner_id' => 'OWNER-A', 'target_id' => 'TAG-A']], $this->caseRows());
 
         $links->sync('OWNER-A', ['Tag-A', 'TAG-B']);
@@ -359,6 +361,8 @@ final class LinkSetTest extends SqliteTestCase
             static fn (array $statement): bool => str_starts_with($statement[0], 'INSERT'),
         ));
         self::assertSame([[$insert, [1, 3, 1, 4], array_fill(0, 4, Types::INTEGER)]], $inserts);
+        // Only SQLite needs a write before the read, to wait for another writer.
+        self::assertStringStartsWith($platform instanceof SQLitePlatform ? 'DELETE ' : 'SELECT ', $statements[0][0]);
     }
 
     /** @return iterable<string, array{AbstractPlatform, string}> */

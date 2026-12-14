@@ -418,9 +418,9 @@ final class EnumValueTest extends SqliteTestCase
         self::assertSame(ModelOrderStatus::New, $ticket->status);
         self::assertSame(ModelOrderPriority::High, $ticket->priority);
         self::assertSame(ModelVatRate::Reduced, $ticket->vat);
-        self::assertCount(3, $this->log->statements());
-        self::assertStringStartsWith('UPDATE "tickets" SET ', $this->log->statements()[1]);
-        self::assertSame(['new', 2, '7', 3], array_values($this->log->queries[1]['params']));
+        self::assertCount(2, $this->log->statements());
+        self::assertStringStartsWith('UPDATE "tickets" SET ', $this->log->statements()[0]);
+        self::assertSame(['new', 2, '7', 3], array_values($this->log->queries[0]['params']));
         self::assertSame(
             ['id' => 3, 'title' => 'gamma', 'status' => 'new', 'priority' => 2, 'vat' => 7],
             $this->stored()[2],
