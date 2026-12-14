@@ -9,6 +9,7 @@ use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\DriverManager;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Result;
+use InvalidArgumentException;
 use SensitiveParameter;
 use Solo\Repository\Internal\FieldValue;
 use Solo\Repository\Internal\Session;
@@ -135,7 +136,7 @@ final readonly class Database implements TransactionManager
     }
 
     /**
-     * @param Types $types
+     * @param array<mixed> $types Checked here, as DBAL's own binding enums are an easy mistake.
      * @param Bindings $params
      * @return array<int<0, max>, string>|array<string, string>
      */
@@ -144,12 +145,19 @@ final readonly class Database implements TransactionManager
         $names = [];
         foreach ($types as $key => $type) {
             $name = $type instanceof Type ? $type->value : $type;
+            if (!is_string($name)) {
+                throw new InvalidArgumentException(sprintf(
+                    'The type of parameter "%s" must be a Type or a DBAL type name; use dbal() for other bindings.',
+                    $key,
+                ));
+            }
             if (isset($params[$key])) {
                 FieldValue::assertBinary((string) $key, $name, $params[$key]);
             }
             $names[$key] = $name;
         }
 
+        /** @var array<int<0, max>, string>|array<string, string> $names Keyed as the caller keyed the types. */
         return $names;
     }
 }

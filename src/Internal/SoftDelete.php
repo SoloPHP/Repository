@@ -73,9 +73,10 @@ final class SoftDelete
         Mapping $mapping,
         Visibility $visibility,
         Closure $expression,
-    ): QueryBuilder {
+    ): void {
         $condition = self::condition($mapping, $visibility, $expression);
-
-        return $condition === null ? $query : $query->andWhere($condition);
+        if ($condition !== null) {
+            $query->andWhere($condition);
+        }
     }
 }

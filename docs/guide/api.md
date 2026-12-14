@@ -58,6 +58,8 @@ Check any extra bindings you add through `dbalQuery()` or `dbal()` yourself.
 SQL methods take `string $sql, array $params = [], array $types = []`.
 Bind values with positional `?` placeholders or named `:name` placeholders.
 Use matching positions or names without the colon in the parameter and type arrays.
+A type is a `Type` case or a DBAL type name. DBAL's `ParameterType` and `ArrayParameterType` are rejected;
+use them through `dbal()`, for example to bind an IN list.
 Types apply to input parameters. Results contain raw driver values.
 For `Type::Binary`, `binary` and `blob`, supply a byte string or `null`. Streams cannot be bound repeatedly.
 SQL has no implicit filtering, soft-delete rules or translation joins.

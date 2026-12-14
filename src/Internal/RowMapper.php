@@ -68,9 +68,25 @@ final readonly class RowMapper
         return $row;
     }
 
-    public function convertValue(string $field, mixed $value): mixed
+    /**
+     * The values of one field, converted as convert() does a row.
+     *
+     * @param list<mixed> $values
+     * @return list<mixed>
+     */
+    public function convertColumn(string $field, array $values): array
     {
-        return $this->convert([$field => $value])[$field];
+        $type = $this->types[$field];
+        $platform = $this->sql->platform();
+        try {
+            foreach ($values as $index => $value) {
+                $values[$index] = $type->convertToPHPValue($value, $platform);
+            }
+        } catch (DbalException $e) {
+            throw Session::translate($e);
+        }
+
+        return $values;
     }
 
     /**

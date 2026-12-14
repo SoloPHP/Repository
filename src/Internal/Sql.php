@@ -139,11 +139,7 @@ final class Sql
      */
     public function rows(QueryBuilder $query, bool $locked = false, ?string $alias = null): Generator
     {
-        if ($query->getMaxResults() === 0) {
-            if ($locked) {
-                $this->assertTransaction();
-            }
-
+        if ($this->readsNothing($query, $locked)) {
             return;
         }
 
@@ -153,6 +149,31 @@ final class Sql
             unset($rows[$index]);
             yield $row;
         }
+    }
+
+    /**
+     * The first column of every row.
+     *
+     * @return list<mixed>
+     */
+    public function column(QueryBuilder $query, bool $locked = false, ?string $alias = null): array
+    {
+        return $this->readsNothing($query, $locked)
+            ? []
+            : $this->fetch($query, static fn (Result $result) => $result->fetchFirstColumn(), $locked, $alias);
+    }
+
+    /** A limit of zero needs no SQL, but a locking read still requires its transaction. */
+    private function readsNothing(QueryBuilder $query, bool $locked): bool
+    {
+        if ($query->getMaxResults() !== 0) {
+            return false;
+        }
+        if ($locked) {
+            $this->assertTransaction();
+        }
+
+        return true;
     }
 
     public function dialect(): ?Dialect

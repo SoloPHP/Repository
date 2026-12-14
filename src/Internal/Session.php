@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Solo\Repository\Internal;
 
 use Closure;
+use Doctrine\DBAL\ArrayParameters\Exception as ParameterException;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception as DbalException;
 use Doctrine\DBAL\Exception\ConnectionLost;
@@ -35,7 +36,8 @@ final class Session
     /** MySQL and MariaDB: ER_SP_DOES_NOT_EXIST, also for a savepoint. */
     private const int MISSING_SAVEPOINT = 1305;
 
-    public static function translate(DbalException $e): DatabaseException
+    /** DBAL reports a missing named parameter by an exception outside its own hierarchy. */
+    public static function translate(DbalException|ParameterException $e): DatabaseException
     {
         $class = match (true) {
             $e instanceof DbalUniqueViolation => UniqueConstraintViolationException::class,
@@ -56,7 +58,7 @@ final class Session
         $inTransaction = $connection->isTransactionActive();
         try {
             return $operation();
-        } catch (DbalException $e) {
+        } catch (DbalException | ParameterException $e) {
             // A surrounding DBAL transactional() must see ConnectionLost to skip rollback
             // when this statement has already closed its transaction.
             if ($e instanceof ConnectionLost && $inTransaction && !$connection->isConnected()) {

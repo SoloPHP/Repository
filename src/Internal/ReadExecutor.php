@@ -143,23 +143,8 @@ final readonly class ReadExecutor
     public function column(string $field, array $orderBy, ?int $limit, int $offset): array
     {
         $query = $this->select([$field], $orderBy, $limit, $offset);
-        if ($limit === 0) {
-            $this->assertLockTransaction();
 
-            return [];
-        }
-
-        $values = $this->sql->fetch(
-            $query,
-            static fn (Result $result) => $result->fetchFirstColumn(),
-            $this->locked,
-            self::ALIAS,
-        );
-        foreach ($values as $index => $value) {
-            $values[$index] = $this->mapper->convertValue($field, $value);
-        }
-
-        return $values;
+        return $this->mapper->convertColumn($field, $this->sql->column($query, $this->locked, self::ALIAS));
     }
 
     /**
@@ -303,17 +288,11 @@ final readonly class ReadExecutor
     {
         $key = $this->mapper->key($operation);
         $this->mapping->requireHydrator('Reading entities');
-        $this->assertLockTransaction();
-
-        return $key;
-    }
-
-    /** Reads that end before their SQL still require a transaction when locked. */
-    private function assertLockTransaction(): void
-    {
         if ($this->locked) {
             $this->sql->assertTransaction();
         }
+
+        return $key;
     }
 
     private function fields(string $alias = self::ALIAS): FieldResolver

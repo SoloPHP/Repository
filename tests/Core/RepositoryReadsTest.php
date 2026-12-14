@@ -333,7 +333,7 @@ final class RepositoryReadsTest extends SqliteTestCase
         self::assertSame([2, 4], array_keys($rows));
         self::assertSame(
             [['en', 1, 1], ['en', 1, 2], ['en', 1, 4]],
-            array_map(static fn(array $q): array => array_values($q['params']), $this->log->selects()),
+            $this->log->boundValues(),
         );
     }
 

@@ -559,7 +559,7 @@ final class RelationLoaderTest extends SqliteTestCase
             [['a-child'], ['b-child'], ['c-child']],
             array_map(fn(object $item): array => self::ids($item->relation('children')), $items),
         );
-        // Each batch clones the prepared read, so no batch carries the keys of another.
+        // Every batch rebinds the key list of one prepared read, so none carries the keys of another.
         self::assertCount(3, $this->log->statements());
         self::assertCount(2, $this->log->queries[1]['params']);
         self::assertCount(1, $this->log->queries[2]['params']);

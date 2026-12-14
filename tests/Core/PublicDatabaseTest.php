@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace Solo\Repository\Tests\Core;
 
 use DateTimeImmutable;
+use Doctrine\DBAL\ArrayParameters\Exception\MissingNamedParameter;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Driver\Exception as DriverError;
 use Doctrine\DBAL\Exception\ConnectionLost;
 use Doctrine\DBAL\Exception\DeadlockException;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException as DbalUniqueViolation;
+use Doctrine\DBAL\ParameterType;
 use Doctrine\DBAL\Result;
 use DomainException;
 use InvalidArgumentException;
@@ -74,6 +77,37 @@ final class PublicDatabaseTest extends TestCase
         self::assertNull($db->fetchOne('SELECT id FROM notes WHERE 1 = 0'));
         self::assertSame([], $db->fetchColumn('SELECT id FROM notes WHERE 1 = 0'));
         self::assertSame([], $db->fetchAll('SELECT id FROM notes WHERE 1 = 0'));
+    }
+
+    public function testAMissingNamedParameterIsADatabaseException(): void
+    {
+        $read = fn (): array => $this->db->fetchAll('SELECT :a, :b', ['a' => 1]);
+        $write = fn (): int => $this->db->execute('INSERT INTO notes (id, title) VALUES (:a, :b)', ['a' => 1]);
+        foreach ([$read, $write, fn (): mixed => $this->db->transaction($write)] as $operation) {
+            try {
+                $operation();
+                self::fail('Expected the unbound parameter to be reported.');
+            } catch (DatabaseException $e) {
+                self::assertInstanceOf(MissingNamedParameter::class, $e->getPrevious());
+                self::assertStringContainsString('"b"', $e->getMessage());
+                self::assertFalse($this->db->inTransaction());
+            }
+        }
+    }
+
+    public function testDbalBindingEnumsAreRejectedAsParameterTypes(): void
+    {
+        foreach ([[[1, 2], ArrayParameterType::INTEGER], [1, ParameterType::INTEGER], [null, ParameterType::NULL]] as [$value, $type]) {
+            try {
+                $this->db->fetchAll('SELECT id FROM notes WHERE id IN (?)', [$value], [$type]);
+                self::fail('Expected the binding type to be rejected.');
+            } catch (InvalidArgumentException $e) {
+                self::assertSame(
+                    'The type of parameter "0" must be a Type or a DBAL type name; use dbal() for other bindings.',
+                    $e->getMessage(),
+                );
+            }
+        }
     }
 
     public function testFalseScalarIsDistinctFromNoRecordAndReleasesItsResult(): void

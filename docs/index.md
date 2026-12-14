@@ -22,7 +22,7 @@ features:
     details: Map an existing table to ordinary PHP objects, or let a model's constructor give the columns and the hydrator. Values are converted before the model is built; partial reads return typed rows.
   - icon: 🔎
     title: Reusable queries
-    details: Reuse filters with `where()` and set locale, visibility and relations independently. Group criteria with Filter, select related owners with EXISTS or a BelongsTo path such as `category.name`, search with LIKE patterns that escape the same way on every database, and read pages that keep tied rows in place and count only when they must.
+    details: Reuse filters with `where()` and set locale, visibility and relations independently. Group criteria with Filter, select owners by related rows with EXISTS, order by a BelongsTo path such as `category.name`, search with LIKE patterns that escape the same way on every database, and read pages that keep tied rows in place and count only when they must.
   - icon: ✍️
     title: Explicit writes
     details: Choose an affected count, a generated ID or a model. Atomic bulk inserts and pivot writes join the application's transactions.

@@ -232,7 +232,7 @@ final readonly class LinkSet
      * Inserts the pairs the operation found missing. Another writer may store one of them after
      * that read: the pair then conflicts over the pivot's required UNIQUE pair and is skipped,
      * since it is the link the caller asked for. Every other error, a foreign-key violation
-     * among them, still propagates. Platforms without upserts insert the pairs as they are.
+     * among them, still propagates.
      *
      * @param array<string, int|string> $ids
      */

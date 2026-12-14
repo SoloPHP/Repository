@@ -296,7 +296,7 @@ readonly class ReadQuery
     final public function value(string $field, array $orderBy = []): mixed
     {
         self::checkArguments(func_num_args(), 2);
-        return $this->rows([$field], $orderBy, 1)[0][$field] ?? null;
+        return $this->pluck($field, $orderBy, 1)[0] ?? null;
     }
 
     /**
@@ -425,7 +425,7 @@ readonly class ReadQuery
 
     private function convert(string $field, mixed $value): mixed
     {
-        return $this->executor->mapper->convertValue($field, $value);
+        return $this->executor->mapper->convert([$field => $value])[$field];
     }
 
     /** @return int|float|numeric-string */

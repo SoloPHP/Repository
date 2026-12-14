@@ -242,10 +242,15 @@ final readonly class RelationQuery
         }
 
         $this->sql->bindKeys($query, $this->keyType, $keys);
-        $owners = [];
+        $ownerKey = $this->owner->mapper->key();
+        $targetKey = $this->target->mapper->key();
+        $owners = $ownerIndexes = $targetIndexes = [];
         foreach ($this->sql->rows($query) as $row) {
-            $owner = $this->owner->mapper->key()->indexFromDatabase($row['br_owner_id']);
-            $target = $this->target->mapper->key()->indexFromDatabase($row['br_target_id']);
+            $owner = PrimaryKey::keyValue($row['br_owner_id']);
+            $target = PrimaryKey::keyValue($row['br_target_id']);
+            // An ID repeats in every link it has, so each is normalized once.
+            $owner = $ownerIndexes[$owner] ??= $ownerKey->indexFromDatabase($owner);
+            $target = $targetIndexes[$target] ??= $targetKey->indexFromDatabase($target);
             $owners[$target][$owner] = true;
         }
 

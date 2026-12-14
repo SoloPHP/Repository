@@ -93,9 +93,13 @@ final readonly class Insert
      * @param non-empty-list<array<string, mixed>> $rows
      * @param non-empty-list<string> $key
      */
-    public function insertMissing(array $rows, array $key): int
+    public function insertMissing(array $rows, array $key): void
     {
-        return $this->sql->dialect() === null ? $this->execute($rows) : $this->upsert($rows, $key, []);
+        if ($this->sql->dialect() === null) {
+            $this->execute($rows);
+        } else {
+            $this->upsert($rows, $key, []);
+        }
     }
 
     /**
