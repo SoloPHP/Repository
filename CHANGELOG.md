@@ -10,12 +10,14 @@ See [Upgrading to 2.0](https://solophp.github.io/Repository/guide/upgrade) for a
   Streams and enum objects are rejected before binding. Nullable parameters still accept NULL.
 - Pass `Database` to repositories. Wrap an existing
   connection once with `Database::fromDbal()`. SQL failures now throw
-  `DatabaseException` with the DBAL cause available via `getPrevious()`.
+  `DatabaseException` or its subclasses `UniqueConstraintViolationException` and
+  `RetryableTransactionException`, with the DBAL cause available via `getPrevious()`.
 - Rename `findBy()` to `all()`, `findOneBy()` to `first()` and `queryBuilder()` to `dbalQuery()`.
 - Move read filters to `where()`. Review positional arguments that now specify order.
-- Rename `insertGetId()` to `insertAndGetId()` and the RC's `create()` to `insertAndFetch()`.
-- `Database` implements the `TransactionManager` interface. Inject it directly and
-  call `transaction()` and `inTransaction()`.
+- Rename `insertGetId()` to `insertAndGetId()`.
+- `TransactionManager` is now an interface, implemented by `Database`. Inject `$db` in
+  place of `new TransactionManager($connection)` and replace `run()` with `transaction()`.
+  `inTransaction()` tells whether a transaction is active.
 - Each `with()` call accepts one explicit `Load` per path. String paths may repeat.
 - `Repository<T>` extends `ReadQuery<T>`. Remove `->read()` from call chains.
   All reads are inherited final methods. Check typed repositories for name
@@ -59,13 +61,13 @@ See [Upgrading to 2.0](https://solophp.github.io/Repository/guide/upgrade) for a
 
 - Roll back package-owned SQLite transactions after a busy commit or deferred foreign key
   violation. A busy commit keeps its retryable exception.
-- Normalizing enum values and explicit IDs leaves references in the caller's data untouched.
+- Normalizing explicit IDs leaves references in the caller's data untouched.
 - Nested ordering paths inherit the locale of each intermediate mapping.
 - Translation reads and deletes enforce the shared parameter budget.
 - Batched and locking reads preserve objects bound to JSON and custom types,
   including enums that DBAL cannot clone.
-- Batch ordering for `lockForUpdate()` and `findMany()` preserves the exact
-  numeric order of BIGINT identifiers beyond the PHP integer range.
+- Batch ordering for `lockForUpdate()` preserves the exact numeric order of BIGINT
+  identifiers beyond the PHP integer range.
 - A MySQL or MariaDB deadlock inside a nested `Database::transaction()` keeps its
   `RetryableTransactionException` and leaves the connection usable. Wrappers that handle
   missing savepoints in `rollbackSavepoint()` no longer allow a partial commit after

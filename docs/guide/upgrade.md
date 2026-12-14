@@ -19,7 +19,7 @@ You can also [connect directly](./api.md#database). Use the same instance
 for raw SQL, repositories and transactions. Use `Type::Decimal` in place of
 `Types::DECIMAL` to remove the Doctrine import. Registered string names still work.
 
-Move `parameterLimit` from `Repository` or `MappedRepository` to the database
+Move `parameterLimit` from the `Repository` constructor to the database
 factory. Remove both named and positional limits from repository constructors.
 All repositories using this instance share the budget, including relation loads.
 The SQL helpers also check the number of supplied parameters.
@@ -62,8 +62,9 @@ try {
 
 Handle `RetryableTransactionException` outside the outermost transaction.
 Retry the whole operation only when it is safe to repeat. The package never
-retries automatically. Let a deadlock escape the callback where it occurred.
-Continuing there can commit later writes individually on MySQL and MariaDB.
+retries automatically. Let a deadlock, or MariaDB's error 1020, escape the callback
+where it occurred. Continuing there can commit later writes individually on MySQL
+and MariaDB.
 
 ```php
 use Solo\Repository\RetryableTransactionException;
@@ -87,10 +88,10 @@ connection. With `$db->transaction()` as the outer boundary, catch
 
 ## Migrate transaction services
 
-`Database` implements `TransactionManager`. Bind the interface to the same `$db`
-instance as the repositories. Remove `new TransactionManager(...)` and
-`$db->transactions()`. Replace `run()` with `transaction()` and `isActive()`
-with `inTransaction()`. Update test doubles to implement the interface.
+`TransactionManager` is now an interface, and `Database` implements it. Bind the interface
+to the same `$db` instance as the repositories. Remove `new TransactionManager(...)` and
+replace `run()` with `transaction()`. Use `inTransaction()` to check for an active
+transaction. Update test doubles to implement the interface.
 
 ## Call reads directly
 
@@ -156,17 +157,19 @@ Repeated calls combine with AND. Move all read filters to `where()`, including
 those previously passed to aggregates, projections, `page()`, `iterateById()`
 and `dbalQuery()`. Remove empty positional filter arguments.
 
-| Earlier calls | 2.0 |
+| 1.x | 2.0 |
 | --- | --- |
-| `$products->all($filter, $order)` | `$products->where($filter)->all($order)` |
-| `$products->first([], $order)` | `$products->first($order)` |
-| `$products->count($filter)` | `$products->where($filter)->count()` |
-| `$products->rows($columns, $filter)` | `$products->where($filter)->rows($columns)` |
-| `$products->page($request, $filter)` | `$products->where($filter)->page($request)` |
+| `$products->read()->findBy($filter, $order)` | `$products->where($filter)->all($order)` |
+| `$products->read()->findOneBy([], $order)` | `$products->first($order)` |
+| `$products->read()->count($filter)` | `$products->where($filter)->count()` |
+| `$products->read()->rows($columns, $filter)` | `$products->where($filter)->rows($columns)` |
+| `$products->read()->page($request, $filter)` | `$products->where($filter)->page($request)` |
 
 Review positional arrays carefully. An old filter such as `['status' => 'ASC']`
-is also a valid order specification. `all()` and `first()` now interpret it as
-sorting. Use `where(['status' => 'ASC'])` to keep the equality condition.
+is also a valid order specification. The second argument of `rows()` was the filter
+in 1.x and is now the order. `all()` and `first()`, formerly `findBy()` and `findOneBy()`,
+now take the order first. All three interpret such an array as sorting.
+Use `where(['status' => 'ASC'])` to keep the equality condition.
 
 ```php
 $active = $products->where(['status' => 'active']);
@@ -185,12 +188,13 @@ Replace dotted criteria keys with `Filter::related()`. Pass individual filters
 directly to `where()`. Group conditions on a single related row in one `related()` call.
 
 ```php
-// Earlier RC
-$products->where(['category.code' => 'chairs', 'search' => $searchFilter]);
+// 1.4 to 1.7
+$products->read()->findBy(['category.code' => 'chairs', 'search' => $searchFilter]);
 
 // 2.0
 $products->where(Filter::related('category', ['code' => 'chairs']))
-    ->where($searchFilter);
+    ->where($searchFilter)
+    ->all();
 ```
 
 If a form or input object already groups field comparisons and named filters
@@ -233,12 +237,13 @@ Iterate over its values to get field names. Both fields read as strings or NULL.
 ## Choose what a write returns
 
 `insert()` and `update()` still return affected row counts. Rename `insertGetId()`
-to `insertAndGetId()` and the earlier RC method `create()` to `insertAndFetch()`.
-`insertAndFetch()` and `updateAndFetch()` return the stored model. Both require a primary
-key and a hydrator. A failed read or model constructor rolls back the write.
+to `insertAndGetId()`. The new `insertAndFetch()` and `updateAndFetch()` return the stored
+model. Both require a primary key and a hydrator. A failed read or model constructor rolls back the write.
 An empty patch only reads the active row. See [repository writes](./api.md#repository-writes).
 
-If you tried the unreleased 1.8 changes, replace `updateOrFail()` with
-`updateAndFetch()`. Move deliberate table-wide deletes from `purgeAll()` to
-explicit SQL through `$db->execute()`. Unknown-field messages now include the table and may
-suggest a correction. Catch the exception class instead of matching its text.
+If you tried the unreleased 1.8 changes, replace `create()` with `insertAndFetch()`,
+`updateOrFail()` with `updateAndFetch()` and `isActive()` with `inTransaction()`.
+Move deliberate table-wide deletes from `purgeAll()` to explicit SQL through
+`$db->execute()`.
+
+Unknown-field messages now include the table and may suggest a correction. Catch the exception class instead of matching its text.

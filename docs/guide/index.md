@@ -170,7 +170,10 @@ Order by `['category.name' => 'ASC']`. Loading a category with `with()` leaves t
 The [public API reference](api.md) defines mappings, translation storage, all four
 relation types, visibility, and transaction behavior. In the source checkout,
 `examples/definitions.php` configures a complete catalog; run
-`php examples/relations.php` after `composer install` to try locale fallback and batch loading. The integration tests verify the four-query budget.
+`php examples/relations.php` after `composer install` to try locale fallback and
+batch loading. The catalog read takes four queries (products, categories, tag links
+and tags) instead of extra queries for each product; the integration tests check
+that count.
 
 ## Further reading
 
